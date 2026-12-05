@@ -27,3 +27,16 @@ leak:libarrow.so
 # frame: the driver drops a few Future / error-string allocations on the error
 # path. clink surfaces the failure cleanly - the leak is the driver's, not ours.
 leak:datastax
+
+# clickhouse-cpp 2.6.2 (clink::clickhouse impl) leaks the server's certificate
+# on a TLS connection it refuses. Its SSLSocket constructor, finding that the
+# certificate did not verify, takes a reference with SSL_get_peer_certificate
+# to print the certificate into the error it throws and never releases it
+# (clickhouse/base/sslsocket.cpp), so each refused verification leaves one X509
+# behind: 384 bytes direct, about 4 KB with what it holds. Hit by the live TLS
+# suites' refusal cases (ClickHouseNativeLiveTls, ClickHouseReconcileLiveTls),
+# which connect to a server whose certificate the named CA did not sign or that
+# is for another host. Everything beneath the constructor in the allocation
+# stack is libssl's and libcrypto's, with no clink frame: a leak per refused
+# connection in the client library, not in clink.
+leak:clickhouse::SSLSocket::SSLSocket
