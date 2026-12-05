@@ -177,6 +177,29 @@ if [ "${ARROW_OBJ_SETTING}" = "OFF" ]; then
     EXTRA_ARGS+=(-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON)
 fi
 
+# CMake 4.5 made source_group(TREE <root> FILES ...) test a path prefix where
+# earlier versions compared strings, and no policy restores the old test. Arrow
+# configures its bundled Boost inside its own tree, and the Boost.Locale of that
+# Boost (1.88.0 with Arrow 24.0.0) lists include/boost/locale.hpp under the root
+# include/boost/locale: a string prefix, not a path prefix. Arrow's configure
+# stops there:
+#   CMake Error at build/_deps/boost-src/libs/locale/CMakeLists.txt:236 (source_group):
+#     source_group ".../include/boost/locale" is not a prefix of file
+#     ".../include/boost/locale.hpp"
+# Source groups only arrange files in an IDE's project view: the Makefile
+# generator used here writes the same build with or without them. So Arrow is
+# configured with the command defined away, under every CMake and not only those
+# that refuse the call, so that one recipe runs on every platform. Boost.Locale
+# has since taken that file out of the call: drop this once the pinned Arrow
+# bundles a Boost that carries the correction.
+mkdir -p "${BUILD_DIR}"
+no_source_groups="${BUILD_DIR}/clink-no-source-groups.cmake"
+cat > "${no_source_groups}" <<'CMAKE'
+function(source_group)
+endfunction()
+CMAKE
+EXTRA_ARGS+=("-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=${no_source_groups}")
+
 echo "build-arrow: configuring (BUNDLED data-path deps, SYSTEM aws-sdk, Parquet+Compute, object stores=${ARROW_OBJ_SETTING}) -> ${PREFIX}"
 cmake -S "${SRC_DIR}/cpp" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
