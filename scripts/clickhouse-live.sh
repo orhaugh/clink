@@ -17,9 +17,11 @@
 #     ClickHouseNativeLiveReplicated.*, whose failover case shuts the first
 #     replica down;
 #   - on 26.8 only, a server with the native port over TLS, for which this
-#     script generates a CA, a server certificate for localhost and a second,
-#     unrelated CA into a temporary directory (scripts/make-clickhouse-test-tls.sh):
-#     ClickHouseNativeLiveTls.*.
+#     script generates a CA, a server certificate for the name localhost and no
+#     address, and a second, unrelated CA into a temporary directory
+#     (scripts/make-clickhouse-test-tls.sh): ClickHouseNativeLiveTls.* and
+#     incident-reconcile's reader on a TLS connection,
+#     ClickHouseReconcileLiveTls.* (their reports counted, none skipped).
 # Then the 25.3 server, for the legacy sink's round trip
 # (ClickHouseLegacySqlLive.* only). A failing case fails the run; every service
 # started is stopped and removed, with its data volume, as soon as its profile
@@ -27,7 +29,8 @@
 # their own, each line writing a googletest report that
 # scripts/check-gtest-reports.py then requires to show every one of them passed
 # and none skipped, so a case whose server variable never arrived fails the run
-# instead of reading as a pass.
+# instead of reading as a pass. The TLS suites are counted the same way: they
+# need three variables beside the host, and skip when one is missing.
 #
 # What the test binaries read, all set here per profile:
 #   CLINK_CLICKHOUSE_TEST_HOST, CLINK_CLICKHOUSE_TEST_PORT   the server (plain port)
@@ -74,9 +77,14 @@ CLICKHOUSE_LIVE_SQL="${CLICKHOUSE_LIVE_SQL:-1}"
 REPORT_DIR="${REPORT_DIR:-${BUILD_DIR}/clickhouse-live-reports}"
 # ClickHouseLegacySqlLive's cases: every line must pass all of them.
 LEGACY_CASES=2
+# The TLS profile's cases, the sink's and the reconcile reader's.
+TLS_SINK_CASES=4
+TLS_RECONCILE_CASES=6
 
+# Nothing when BUILD_DIR is not there: the checks below then say what is
+# missing, where a failed find would end the script without a word.
 find_bin() {
-    find "${BUILD_DIR}" -name "$1" -type f -perm -u+x 2>/dev/null | head -1
+    find "${BUILD_DIR}" -name "$1" -type f -perm -u+x 2>/dev/null | head -1 || true
 }
 BIN="${BIN:-$(find_bin clink_clickhouse_tests)}"
 if [ -z "${BIN}" ] || [ ! -x "${BIN}" ]; then
@@ -97,7 +105,7 @@ if [ -n "${TYPED_JOB:-}" ] && [ ! -f "${TYPED_JOB}" ]; then
     echo "clickhouse-live: TYPED_JOB=${TYPED_JOB} does not exist" >&2
     exit 1
 fi
-TYPED_JOB="${TYPED_JOB:-$(find "${BUILD_DIR}" -name clickhouse_typed_job.so -type f 2>/dev/null | head -1)}"
+TYPED_JOB="${TYPED_JOB:-$(find "${BUILD_DIR}" -name clickhouse_typed_job.so -type f 2>/dev/null | head -1 || true)}"
 typed_job_env=()
 if [ -n "${TYPED_JOB}" ]; then
     typed_job_env=(CLINK_CLICKHOUSE_TYPED_JOB="${TYPED_JOB}")
@@ -168,9 +176,9 @@ run_counted() {
     fi
 }
 
-# A CA, a server certificate it signs for localhost and 127.0.0.1, and a second
-# CA that signs nothing here (scripts/make-clickhouse-test-tls.sh, which the wheels
-# workflow uses too).
+# A CA, a server certificate it signs for the name localhost and no address,
+# and a second CA that signs nothing here (scripts/make-clickhouse-test-tls.sh,
+# which the wheels workflow uses too).
 make_tls() {
     tls_dir="$(mktemp -d "${CLICKHOUSE_LIVE_TMPDIR:-${TMPDIR:-/tmp}}/clink-clickhouse-tls.XXXXXX")"
     "${ROOT}/scripts/make-clickhouse-test-tls.sh" "${tls_dir}"
@@ -219,11 +227,14 @@ for line in ${CLICKHOUSE_LINES}; do
         make_tls
         export CLINK_CLICKHOUSE_TLS_DIR="${tls_dir}"
         up clickhouse-26-8-tls
-        run "26.8 TLS" "${BIN}" 'ClickHouseNativeLiveTls.*' \
-            CLINK_CLICKHOUSE_TEST_PORT=19158 CLINK_CLICKHOUSE_TEST_LINE=26.8 \
-            CLINK_CLICKHOUSE_TEST_TLS_PORT=19458 \
-            CLINK_CLICKHOUSE_TEST_TLS_CA="${tls_dir}/ca.crt" \
-            CLINK_CLICKHOUSE_TEST_TLS_WRONG_CA="${tls_dir}/wrong-ca.crt"
+        tls_env=(CLINK_CLICKHOUSE_TEST_PORT=19158 CLINK_CLICKHOUSE_TEST_LINE=26.8
+            CLINK_CLICKHOUSE_TEST_TLS_PORT=19458
+            CLINK_CLICKHOUSE_TEST_TLS_CA="${tls_dir}/ca.crt"
+            CLINK_CLICKHOUSE_TEST_TLS_WRONG_CA="${tls_dir}/wrong-ca.crt")
+        run_counted "26.8 TLS" "${BIN}" 'ClickHouseNativeLiveTls.*' \
+            "ClickHouseNativeLiveTls.*=${TLS_SINK_CASES}" "${tls_env[@]}"
+        run_counted "26.8 reconcile reader over TLS" "${BIN}" 'ClickHouseReconcileLiveTls.*' \
+            "ClickHouseReconcileLiveTls.*=${TLS_RECONCILE_CASES}" "${tls_env[@]}"
         down clickhouse-26-8-tls
         rm -rf "${tls_dir}"
         tls_dir=""

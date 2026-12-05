@@ -19,7 +19,9 @@
 //     CLINK_CLICKHOUSE_TEST_HOST, CLINK_CLICKHOUSE_TEST_PORT (plain, for
 //     setup), CLINK_CLICKHOUSE_TEST_TLS_PORT, CLINK_CLICKHOUSE_TEST_TLS_CA (the
 //     CA that signed the server's certificate) and
-//     CLINK_CLICKHOUSE_TEST_TLS_WRONG_CA (one that did not).
+//     CLINK_CLICKHOUSE_TEST_TLS_WRONG_CA (one that did not). The script's
+//     certificate names localhost and no address, so the same server reached
+//     as 127.0.0.1 presents a certificate for another host.
 //
 // Every fault-free case asserts that count() and uniqExact(id) equal the rows
 // produced, that the numeric sums equal what was sent, and that there are no
@@ -1442,6 +1444,25 @@ TEST_F(ClickHouseNativeLiveTls, AServerTheNamedCaDidNotSignIsRefusedAtOpen) {
     const auto error = live_error([&] { sink.open(); });
     ASSERT_TRUE(error);
     EXPECT_EQ(error->code(), code::kTlsVerifyFailed) << error->what();
+    EXPECT_LT(LiveClock::now() - t0, 10s) << "a verify failure was retried";
+    EXPECT_EQ(rows("t"), 0U);
+}
+
+// The CA is the right one and the certificate is good, for localhost. Reached
+// by an address it does not name, only the check of the name stands between
+// the sink and the server.
+TEST_F(ClickHouseNativeLiveTls, ACertificateForAnotherHostIsRefusedAtOpen) {
+    if (host_ != "localhost") {
+        GTEST_SKIP() << "needs the script's server, whose certificate names localhost alone";
+    }
+    auto p = tls_params(ca_);
+    p["host"] = "127.0.0.1";
+    LiveSink sink(p);
+    const auto t0 = LiveClock::now();
+    const auto error = live_error([&] { sink.open(); });
+    ASSERT_TRUE(error) << "a certificate for localhost was accepted from 127.0.0.1";
+    EXPECT_EQ(error->code(), code::kTlsVerifyFailed) << error->what();
+    EXPECT_TRUE(live_has(error->what(), "mismatch")) << error->what();
     EXPECT_LT(LiveClock::now() - t0, 10s) << "a verify failure was retried";
     EXPECT_EQ(rows("t"), 0U);
 }

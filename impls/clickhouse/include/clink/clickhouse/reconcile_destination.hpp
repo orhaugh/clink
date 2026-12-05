@@ -33,8 +33,13 @@ struct ReconcileConnection {
     std::string password;
     std::string database;
     std::string table;
+    // The native protocol over TLS. The server's certificate must chain to a
+    // trusted CA and be for `host`: tls_ca_file, when set, is the only CA
+    // trusted; otherwise OpenSSL's default locations are, which SSL_CERT_FILE
+    // and SSL_CERT_DIR replace. tls_verify off checks neither the chain nor
+    // the name.
     bool secure{false};
-    std::string tls_ca_file;  // only this CA, when set
+    std::string tls_ca_file;
     bool tls_verify{true};
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{10}};
 };
@@ -43,10 +48,25 @@ struct ReconcileConnection {
 [[nodiscard]] bool reconcile_destination_available() noexcept;
 [[nodiscard]] bool reconcile_destination_tls_available() noexcept;
 
-// Throws std::runtime_error when the build cannot read ClickHouse, or TLS is
-// asked for and the client has none. Connects on first use.
+// Throws std::runtime_error when the build cannot read ClickHouse, when TLS is
+// asked for and the client has none, and when a TLS connection names a CA file
+// that cannot serve: one that is missing, is a directory, cannot be read, or
+// that OpenSSL cannot load a certificate from. The file is named in the
+// refusal, and nothing has connected by then. The CA file is read here and not
+// again: every connection the destination makes trusts what the file held
+// then. Connects on first use.
 [[nodiscard]] std::unique_ptr<incident::reconcile::Destination> make_reconcile_destination(
     ReconcileConnection connection, incident::reconcile::ReadBounds bounds);
+
+// The reason a read gives for a TLS connection the client refused, from what
+// the client said. The client appends the server's certificate, printed whole,
+// to such an error; the reason keeps who the certificate is for, its names,
+// who issued it and when it ends, and for a certificate that was not accepted
+// says what it was checked against: the CA file, or OpenSSL's default
+// locations with SSL_CERT_FILE and SSL_CERT_DIR as this process has them. Any
+// other text comes back as it is. Exposed for tests.
+[[nodiscard]] std::string reconcile_tls_reason(std::string_view client_text,
+                                               const ReconcileConnection& connection);
 
 // The statements it sends, exposed for tests. A column's value expression
 // selects, as String, what canon:: needs for its type; a row read selects, per

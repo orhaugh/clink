@@ -2,16 +2,30 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
+#include <unistd.h>
 #include <utility>
 
 #include <clickhouse/client.h>
 #include <clickhouse/columns/string.h>
+#include <clickhouse/exceptions.h>
+#include <sys/stat.h>
 
 #include "native/sql_text.hpp"
+
+#if defined(CLINK_CLICKHOUSE_NATIVE_TLS)
+#include <openssl/err.h>
+
+// The client's TLS socket factory, which upstream does not install. The sink's
+// socket_factory.cpp asserts the client version this header was taken from.
+#include "native/vendor/clickhouse/base/sslsocket.h"
+#endif
 
 namespace clink::clickhouse {
 
@@ -93,14 +107,216 @@ std::string canon_observed(bool is_null, std::string_view text, const rc::Column
     return "!" + t.spelling + " is not compared";
 }
 
-std::string server_error_text(const std::exception& e) {
-    return e.what();
+// ---- the connection ---------------------------------------------------------
+
+// Why `path` cannot serve as the CA file, or nothing when it can be opened.
+std::optional<std::string> ca_file_problem(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        const int err = errno;
+        if (err == ENOENT || err == ENOTDIR) {
+            return std::string{"does not exist"};
+        }
+        return "cannot be reached: " + std::system_category().message(err);
+    }
+    if (S_ISDIR(st.st_mode)) {
+        return std::string{"is a directory, where a file of CA certificates is needed"};
+    }
+    if (::access(path.c_str(), R_OK) != 0) {
+        const int err = errno;
+        return "cannot be read: " + std::system_category().message(err);
+    }
+    return std::nullopt;
+}
+
+::clickhouse::ClientOptions client_options(const ReconcileConnection& c, const rc::ReadBounds& b) {
+    ::clickhouse::ClientOptions o;
+    o.SetHost(c.host)
+        .SetPort(c.port)
+        .SetUser(c.user)
+        .SetPassword(c.password)
+        .SetDefaultDatabase("system")
+        .SetPingBeforeQuery(false)
+        .SetSendRetries(1)
+        .SetConnectionConnectTimeout(c.connect_timeout)
+        // The server enforces max_execution_time; this bounds a server that
+        // stops answering at all.
+        .SetConnectionRecvTimeout(b.query_timeout + std::chrono::seconds{10})
+        .SetConnectionSendTimeout(b.query_timeout + std::chrono::seconds{10});
+    if (c.secure) {
+        // The certificate is checked against the host connected to, which is
+        // also the name the handshake asks the server for.
+        ::clickhouse::ClientOptions::SSLOptions ssl;
+        ssl.SetUseSNI(true).SetSkipVerification(!c.tls_verify);
+        if (!c.tls_ca_file.empty()) {
+            // A named CA is the only one trusted: the system's store would
+            // widen it.
+            ssl.SetPathToCAFiles({c.tls_ca_file}).SetUseDefaultCALocations(false);
+        }
+        o.SetSSLOptions(std::move(ssl));
+    }
+    return o;
+}
+
+#if defined(CLINK_CLICKHOUSE_NATIVE_TLS)
+// The client's "OpenSSL error: <packed code> : <reason>" without the code,
+// which says nothing outside OpenSSL.
+std::string_view openssl_reason(std::string_view said) {
+    constexpr std::string_view kPrefix = "OpenSSL error: ";
+    constexpr std::string_view kSeparator = " : ";
+    if (said.starts_with(kPrefix)) {
+        const auto sep = said.find(kSeparator, kPrefix.size());
+        if (sep != std::string_view::npos) {
+            return said.substr(sep + kSeparator.size());
+        }
+    }
+    return said;
+}
+
+// The factory a destination's TLS connections are made through. Making it
+// loads the CA file, so a file that is there and holds no certificate fails
+// here, by name, before anything connects; what a handshake then says is about
+// the server alone.
+std::shared_ptr<::clickhouse::SocketFactory> tls_socket_factory(
+    const ReconcileConnection& c, const ::clickhouse::ClientOptions& o) {
+    // The client words a failure from the oldest error in this thread's
+    // OpenSSL queue and takes that one off, where one failure can leave
+    // several. Emptied before each attempt, the queue holds that attempt's
+    // errors alone, so a refusal gives its own reason and not an earlier
+    // one's.
+    ERR_clear_error();
+    try {
+        return std::make_shared<::clickhouse::SSLSocketFactory>(o);
+    } catch (const ::clickhouse::OpenSSLError& e) {
+        const std::string why{openssl_reason(e.what())};
+        if (c.tls_ca_file.empty()) {
+            throw std::runtime_error("OpenSSL could not set up its default CA locations: " + why);
+        }
+        throw std::runtime_error("the CA file '" + c.tls_ca_file +
+                                 "' could not be loaded by OpenSSL: " + why);
+    }
+}
+
+// A client owns the factory it is given, and a destination connects again
+// after a read that failed: each client takes this handle on the one factory
+// made when the destination was opened, so the CA file is read once, then,
+// and never again.
+class SharedSocketFactory final : public ::clickhouse::SocketFactory {
+public:
+    explicit SharedSocketFactory(std::shared_ptr<::clickhouse::SocketFactory> made)
+        : made_(std::move(made)) {}
+
+    std::unique_ptr<::clickhouse::SocketBase> connect(
+        const ::clickhouse::ClientOptions& opts, const ::clickhouse::Endpoint& endpoint) override {
+        return made_->connect(opts, endpoint);
+    }
+
+    void sleepFor(const std::chrono::milliseconds& duration) override { made_->sleepFor(duration); }
+
+private:
+    std::shared_ptr<::clickhouse::SocketFactory> made_;
+};
+#endif
+
+std::string_view trimmed(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t\r");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
+// A field of a certificate for a reason: at most `kFieldBytes` of it. The
+// certificate is the server's to choose, and one that was not accepted is no
+// one's to trust with the length of a report's line.
+constexpr std::size_t kFieldBytes = 256;
+
+void append_field(std::string& out, std::string_view field) {
+    out += field.substr(0, kFieldBytes);
+    if (field.size() > kFieldBytes) {
+        out += "...";
+    }
+}
+
+// Who a certificate is for, from OpenSSL's printed form of it: the subject,
+// the names it carries, the issuer and the end of its validity, or nothing
+// when the text holds none of them.
+std::string certificate_summary(std::string_view printed) {
+    std::string_view subject;
+    std::string_view issuer;
+    std::string_view names;
+    std::string_view not_after;
+    bool names_next = false;
+    while (!printed.empty()) {
+        const auto end = printed.find('\n');
+        const std::string_view line = trimmed(printed.substr(0, end));
+        printed = end == std::string_view::npos ? std::string_view{} : printed.substr(end + 1);
+        const auto value_of = [&](std::string_view label) {
+            return line.starts_with(label) ? trimmed(line.substr(label.size()))
+                                           : std::string_view{};
+        };
+        if (names_next) {
+            names = line;
+            names_next = false;
+        } else if (line.starts_with("X509v3 Subject Alternative Name:")) {
+            names_next = true;
+        } else if (subject.empty() && line.starts_with("Subject:")) {
+            subject = value_of("Subject:");
+        } else if (issuer.empty() && line.starts_with("Issuer:")) {
+            issuer = value_of("Issuer:");
+        } else if (not_after.empty() && line.starts_with("Not After")) {
+            const auto colon = line.find(':');
+            not_after = colon == std::string_view::npos ? std::string_view{}
+                                                        : trimmed(line.substr(colon + 1));
+        }
+    }
+    if (subject.empty() && issuer.empty() && names.empty()) {
+        return {};
+    }
+    std::string out = "the certificate is for ";
+    append_field(out, subject.empty() ? std::string_view{"no subject"} : subject);
+    if (!names.empty()) {
+        out += " (";
+        append_field(out, names);
+        out += ")";
+    }
+    if (!issuer.empty()) {
+        out += ", issued by ";
+        append_field(out, issuer);
+    }
+    if (!not_after.empty()) {
+        out += ", valid until ";
+        append_field(out, not_after);
+    }
+    return out;
+}
+
+// What a connection that names no CA is checked against, with what the
+// environment puts in the place of OpenSSL's own file and directory: a
+// variable that is set stands in for its default even when nothing is at the
+// path it gives.
+std::string default_ca_locations() {
+    std::string env;
+    for (const char* name : {"SSL_CERT_FILE", "SSL_CERT_DIR"}) {
+        if (const char* value = std::getenv(name); value != nullptr) {
+            env += env.empty() ? "" : ", ";
+            env += name;
+            env += "='";
+            env += value;
+            env += "'";
+        }
+    }
+    return env.empty() ? std::string{"OpenSSL's default CA locations"}
+                       : "OpenSSL's default CA locations (" + env + ")";
 }
 
 class ClickHouseDestination final : public rc::Destination {
 public:
-    ClickHouseDestination(ReconcileConnection c, rc::ReadBounds b)
-        : conn_(std::move(c)), bounds_(b) {}
+    // `tls` is the factory of a TLS connection, and nothing for a plain one.
+    ClickHouseDestination(ReconcileConnection c,
+                          rc::ReadBounds b,
+                          std::shared_ptr<::clickhouse::SocketFactory> tls)
+        : conn_(std::move(c)), bounds_(b), tls_(std::move(tls)) {}
 
     rc::DestinationDescription describe() override {
         rc::DestinationDescription d;
@@ -228,28 +444,19 @@ private:
         std::vector<std::vector<std::string>> rows;
         try {
             if (!client_) {
-                ::clickhouse::ClientOptions o;
-                o.SetHost(conn_.host)
-                    .SetPort(conn_.port)
-                    .SetUser(conn_.user)
-                    .SetPassword(conn_.password)
-                    .SetDefaultDatabase("system")
-                    .SetPingBeforeQuery(false)
-                    .SetSendRetries(1)
-                    .SetConnectionConnectTimeout(conn_.connect_timeout)
-                    // The server enforces max_execution_time; this bounds a server
-                    // that stops answering at all.
-                    .SetConnectionRecvTimeout(bounds_.query_timeout + std::chrono::seconds{10})
-                    .SetConnectionSendTimeout(bounds_.query_timeout + std::chrono::seconds{10});
-                if (conn_.secure) {
-                    ::clickhouse::ClientOptions::SSLOptions ssl;
-                    if (!conn_.tls_ca_file.empty()) {
-                        ssl.SetPathToCAFiles({conn_.tls_ca_file}).SetUseDefaultCALocations(false);
-                    }
-                    ssl.SetSkipVerification(!conn_.tls_verify);
-                    o.SetSSLOptions(std::move(ssl));
+                const ::clickhouse::ClientOptions o = client_options(conn_, bounds_);
+#if defined(CLINK_CLICKHOUSE_NATIVE_TLS)
+                if (tls_) {
+                    // As in tls_socket_factory: what this connection's
+                    // handshake and reads say is then their own.
+                    ERR_clear_error();
+                    client_ = std::make_unique<::clickhouse::Client>(
+                        o, std::make_unique<SharedSocketFactory>(tls_));
                 }
-                client_ = std::make_unique<::clickhouse::Client>(o);
+#endif
+                if (!client_) {
+                    client_ = std::make_unique<::clickhouse::Client>(o);
+                }
             }
             client_->Select(sql, [&](const ::clickhouse::Block& block) {
                 if (block.GetRowCount() == 0) {
@@ -277,15 +484,19 @@ private:
                     rows.push_back(std::move(row));
                 }
             });
+        } catch (const ::clickhouse::OpenSSLError& e) {
+            client_.reset();
+            throw rc::DestinationUnavailable(reconcile_tls_reason(e.what(), conn_));
         } catch (const std::exception& e) {
             client_.reset();
-            throw rc::DestinationUnavailable(server_error_text(e));
+            throw rc::DestinationUnavailable(e.what());
         }
         return rows;
     }
 
     ReconcileConnection conn_;
     rc::ReadBounds bounds_;
+    std::shared_ptr<::clickhouse::SocketFactory> tls_;
     std::unique_ptr<::clickhouse::Client> client_;
 };
 
@@ -311,7 +522,60 @@ std::unique_ptr<rc::Destination> make_reconcile_destination(ReconcileConnection 
     if (connection.database.empty() || connection.table.empty()) {
         throw std::runtime_error("a reconciliation needs the database and the table");
     }
-    return std::make_unique<ClickHouseDestination>(std::move(connection), bounds);
+    std::shared_ptr<::clickhouse::SocketFactory> tls;
+    if (connection.secure) {
+        // Checked whether or not the certificate will be verified: a CA that
+        // was named and cannot serve is a mistake either way.
+        if (!connection.tls_ca_file.empty()) {
+            if (const auto problem = ca_file_problem(connection.tls_ca_file)) {
+                throw std::runtime_error("the CA file '" + connection.tls_ca_file + "' " +
+                                         *problem);
+            }
+        }
+#if defined(CLINK_CLICKHOUSE_NATIVE_TLS)
+        // Made now, which proves the CA file loads, and kept for every
+        // connection: the file is not read again.
+        tls = tls_socket_factory(connection, client_options(connection, bounds));
+#endif
+    }
+    return std::make_unique<ClickHouseDestination>(std::move(connection), bounds, std::move(tls));
+}
+
+std::string reconcile_tls_reason(std::string_view client_text,
+                                 const ReconcileConnection& connection) {
+    constexpr std::string_view kCertificate = "\nServer certificate: ";
+    constexpr std::string_view kNotVerified = "Failed to verify SSL connection, X509_v error: ";
+    const auto cut = client_text.find(kCertificate);
+    const std::string_view said = trimmed(client_text.substr(0, cut));
+    const std::string certificate =
+        cut == std::string_view::npos
+            ? std::string{}
+            : certificate_summary(client_text.substr(cut + kCertificate.size()));
+    if (!said.starts_with(kNotVerified)) {
+        if (cut == std::string_view::npos) {
+            return std::string{client_text};
+        }
+        return certificate.empty() ? std::string{said} : std::string{said} + "; " + certificate;
+    }
+    // "<number> <what OpenSSL calls it>".
+    const std::string_view error = said.substr(kNotVerified.size());
+    const auto space = error.find(' ');
+    std::string out = "the server's certificate was not accepted (X509 error ";
+    out += error.substr(0, space);
+    if (space != std::string_view::npos) {
+        out += ", ";
+        out += trimmed(error.substr(space + 1));
+    }
+    out += "); ";
+    if (!certificate.empty()) {
+        out += certificate;
+        out += "; ";
+    }
+    out += "it was checked against ";
+    out += connection.tls_ca_file.empty() ? default_ca_locations()
+                                          : "the CA file '" + connection.tls_ca_file + "' alone";
+    out += " and for the host '" + connection.host + "'";
+    return out;
 }
 
 std::string reconcile_settings(const rc::ReadBounds& bounds) {
