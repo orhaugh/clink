@@ -243,6 +243,35 @@ class Healthy(RunnerTest):
         self.assertIn("--password-env=DEST_SECRET", argv)
         self.assertNotIn("--coverage=complete-table", argv)
 
+    def test_the_destinations_tls_settings_reach_the_reconciliation(self):
+        self.w.complete(1)
+        old = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = "/etc/clink/operators-ca.pem"
+        try:
+            code = self.w.run(destination={"port": 9440, "secure": True,
+                                           "tls_ca_file": "/etc/clink/ca.pem",
+                                           "tls_verify": False})
+        finally:
+            if old is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = old
+        self.assertEqual(code, 0, self.w.last_output)
+        call = next(c for c in self.w.calls("incident-reconcile"))
+        for flag in ("--port=9440", "--secure", "--tls-ca-file=/etc/clink/ca.pem",
+                     "--tls-verify=false"):
+            self.assertIn(flag, call["argv"])
+        # A step's environment is the base one and its own credential. The
+        # runner's SSL_CERT_FILE is not in it, which is why a private CA is
+        # named in tls_ca_file.
+        self.assertNotIn("SSL_CERT_FILE", call["env"])
+
+    def test_a_plain_destination_is_given_no_tls_flag(self):
+        self.w.complete(1)
+        self.assertEqual(self.w.run(), 0, self.w.last_output)
+        argv = next(c for c in self.w.calls("incident-reconcile"))["argv"]
+        self.assertFalse([a for a in argv if a == "--secure" or a.startswith("--tls-")], argv)
+
     def test_a_scope_with_no_record_is_covered_as_empty(self):
         self.w.complete(1, 2, 3)
         self.w.at(2, ranges=[[0, 10, 10]], rows=0)
