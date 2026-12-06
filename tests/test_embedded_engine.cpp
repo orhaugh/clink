@@ -6,6 +6,7 @@
 // runner threads).
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
+#include <sys/file.h>
 
 #include "clink/config/json.hpp"
 #include "clink/embed/embedded_engine.hpp"
@@ -1458,7 +1460,7 @@ namespace {
 // fingerprint it recorded, taken by running each script under the v0.10.0
 // runtime image with --checkpoint-dir and reading _jobs/1/graph-fingerprint.
 // The fingerprint hashes every path in the script, so the inputs live at fixed
-// paths, one file per case so concurrently running cases never share one.
+// paths, one file per case. A test that writes them holds GoldenDirLock.
 struct ReleasedFingerprint {
     const char* label;
     std::vector<std::pair<std::string, std::vector<std::string>>> inputs;  // file -> lines
@@ -1467,6 +1469,39 @@ struct ReleasedFingerprint {
 };
 
 const char* const kGoldenDir = "/tmp/clink-fingerprint-golden";
+
+// Holds the golden directory, which must exist, for one test. ctest runs every
+// test in a process of its own, and two tests write, read and remove the same
+// case's input there: without this, one removes the file between the other's
+// write and its source's open. The lock is an exclusive flock on the directory
+// itself, so it excludes other processes and the kernel drops it with the
+// descriptor, however the test ends.
+class GoldenDirLock {
+public:
+    GoldenDirLock() : fd_(::open(kGoldenDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {
+        if (fd_ < 0) {
+            return;
+        }
+        int rc = 0;
+        do {
+            rc = ::flock(fd_, LOCK_EX);
+        } while (rc != 0 && errno == EINTR);
+        held_ = rc == 0;
+    }
+    ~GoldenDirLock() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+    GoldenDirLock(const GoldenDirLock&) = delete;
+    GoldenDirLock& operator=(const GoldenDirLock&) = delete;
+
+    [[nodiscard]] bool held() const { return held_; }
+
+private:
+    int fd_;
+    bool held_{false};
+};
 
 std::vector<ReleasedFingerprint> v0100_fingerprints() {
     const std::string d = kGoldenDir;
@@ -1608,6 +1643,8 @@ std::string read_file(const fs::path& path) {
 TEST(EmbeddedEngine, AJobInterruptedUnderTheLastReleaseResumes) {
     std::error_code ec;
     fs::create_directories(kGoldenDir, ec);
+    const GoldenDirLock golden;
+    ASSERT_TRUE(golden.held()) << "cannot lock " << kGoldenDir;
     for (const auto& c : v0100_fingerprints()) {
         SCOPED_TRACE(c.label);
         for (const auto& [file, lines] : c.inputs) {
@@ -1697,6 +1734,8 @@ TEST(EmbeddedEngine, JobsCarryingTimestampsKeepTheFingerprintsTheLastReleaseReco
 TEST(EmbeddedEngine, AdmittingTheSecondRowLayoutLeavesTheResumeFingerprintAlone) {
     std::error_code ec;
     fs::create_directories(kGoldenDir, ec);
+    const GoldenDirLock golden;
+    ASSERT_TRUE(golden.held()) << "cannot lock " << kGoldenDir;
     const auto cases = v0100_fingerprints();
     const auto& c = cases.front();  // the window into the bind: one stamped window
     ASSERT_EQ(std::string{c.label}, "window into the bind");
