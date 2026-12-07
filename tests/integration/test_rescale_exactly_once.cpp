@@ -1643,9 +1643,22 @@ protected:
             << "the rescale request was refused: " << out;
     }
 
-    void expect_exactly_once_to_the_end(Cluster& c, const char* scenario) {
+    // The Coordinator removes a job's manifest when the job ends, which can be
+    // a few milliseconds after its last output is committed. So the manifest
+    // the new leader runs the job under is sampled while the job runs:
+    // `under_new_leader`, when given, receives the last one read.
+    void expect_exactly_once_to_the_end(Cluster& c,
+                                        const char* scenario,
+                                        ManifestView* under_new_leader = nullptr) {
         const bool finished = clink::itest::await(
-            [&] { return verify_exactly_once(out_dir_, kTotalRecords).missing.empty(); },
+            [&] {
+                if (under_new_leader != nullptr) {
+                    if (const auto view = manifest_view(c, "counter"); view.parallelism) {
+                        *under_new_leader = view;
+                    }
+                }
+                return verify_exactly_once(out_dir_, kTotalRecords).missing.empty();
+            },
             std::chrono::seconds(120));
         const auto v = verify_exactly_once(out_dir_, kTotalRecords);
         EXPECT_TRUE(v.duplicated.empty())
@@ -1692,15 +1705,16 @@ TEST_F(RescaleUnderHaTest, ATakeoverAfterACheckpointAtTheNewLayoutKeepsTheRescal
 
     ASSERT_TRUE(c.kill_leader_and_await_failover().has_value())
         << "no standby took over after the leader was killed";
-    expect_exactly_once_to_the_end(c, "takeover after a checkpoint at the new layout");
+    ManifestView after_takeover;
+    expect_exactly_once_to_the_end(
+        c, "takeover after a checkpoint at the new layout", &after_takeover);
     const auto now = c.current_leader_index();
     ASSERT_TRUE(now.has_value());
     EXPECT_TRUE(c.ha_coordinator(*now).log_contains("recovered job_id=1"));
     EXPECT_FALSE(c.ha_coordinator(*now).log_contains("written before its rescale"))
         << "the newest checkpoint was at the new layout, yet the takeover planned the graph "
            "before the rescale";
-    EXPECT_EQ(manifest_view(c, "counter").parallelism,
-              std::optional<std::uint32_t>{kMaxParallelism})
+    EXPECT_EQ(after_takeover.parallelism, std::optional<std::uint32_t>{kMaxParallelism})
         << "the takeover did not keep the rescale";
     sub->kill_and_reap();
 }
@@ -1730,10 +1744,12 @@ TEST_F(RescaleUnderHaTest, ATakeoverBeforeAnyCheckpointAtTheNewLayoutRecoversThe
         << c.describe_coordinator_exits();
     EXPECT_TRUE(c.ha_coordinator(0).log_contains("replanned job_id=1"))
         << "the leader stopped before the replan, so the case did not reach its window";
-    expect_exactly_once_to_the_end(c, "takeover before a checkpoint at the new layout");
+    ManifestView after_takeover;
+    expect_exactly_once_to_the_end(
+        c, "takeover before a checkpoint at the new layout", &after_takeover);
     EXPECT_TRUE(c.ha_coordinator(1).log_contains("written before its rescale"))
         << "the takeover did not plan the graph that wrote the checkpoint it restored";
-    EXPECT_EQ(manifest_view(c, "counter").parallelism, std::optional<std::uint32_t>{1})
+    EXPECT_EQ(after_takeover.parallelism, std::optional<std::uint32_t>{1})
         << "the recovered job does not run as it did before the rescale";
     sub->kill_and_reap();
 }
