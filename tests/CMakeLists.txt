@@ -379,8 +379,12 @@ if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     set(_clink_core_test_timeout 300)
 endif()
 
+# Listing the suite's tests takes over four seconds in an AddressSanitizer
+# build, against a default discovery bound of five, and a listing that times
+# out fails the whole ctest run before a test has started.
 gtest_discover_tests(clink_core_tests
     DISCOVERY_MODE PRE_TEST
+    DISCOVERY_TIMEOUT 120
     PROPERTIES TIMEOUT ${_clink_core_test_timeout} LABELS core
 )
 
