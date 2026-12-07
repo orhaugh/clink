@@ -21,11 +21,13 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unistd.h>
 #include <vector>
 
 #include <arrow/api.h>
@@ -54,6 +56,7 @@
 #include "clink/runtime/job_config.hpp"
 #include "clink/runtime/key_groups.hpp"
 #include "clink/runtime/local_executor.hpp"
+#include "clink/runtime/memory_budget.hpp"
 #include "clink/runtime/network/local_data_plane.hpp"
 #include "clink/sql/analyze.hpp"
 #include "clink/sql/async_function_registry.hpp"
@@ -9287,6 +9290,325 @@ TEST(SqlRuntime, OuterIntervalJoinAsyncMatchesSyncPath) {
         EXPECT_EQ(async_rows, sync_rows) << "async FULL OUTER must match the sync path";
         EXPECT_GT(rrb->remote_loads(), 0u) << "FULL OUTER did not ride the deferring backend";
     }
+}
+
+namespace {
+
+// Drives one interval_join_row operator over its two input channels, on one of
+// the operator's three ways of holding its buffers, so a test decides the order
+// the operator sees: each step waits for the watermark the operator forwards.
+// The join is
+//   clicks c JOIN orders o ON c.user_id = o.user_id
+//     AND c.click_ts BETWEEN o.order_ts - 50 AND o.order_ts + 200
+// which is lower = -50 and upper = 200 on left.ts - right.ts.
+class IntervalJoinEvictionRig {
+public:
+    enum class Buffers { InMemory, SpilledEntries, DeferringBackend };
+    using Pair = std::pair<std::int64_t, std::int64_t>;  // (c_user_id, o_user_id), -1 for NULL
+    using Channel = BoundedChannel<StreamElement<Row>>;
+
+    static constexpr const char* kUid = "interval-join-eviction";
+
+    static const char* describe(Buffers buffers) {
+        switch (buffers) {
+            case Buffers::InMemory:
+                return "in memory";
+            case Buffers::SpilledEntries:
+                return "as spilled entries";
+            case Buffers::DeferringBackend:
+                return "in a deferring backend";
+        }
+        return "?";
+    }
+
+    static StreamElement<Row> click(std::int64_t user, std::int64_t ts) {
+        Row r;
+        r.values["user_id"] = clink::config::JsonValue{user};
+        r.values["click_ts"] = clink::config::JsonValue{ts};
+        r.values["page"] = clink::config::JsonValue{std::string{"home"}};
+        Batch<Row> batch;
+        batch.emplace(std::move(r));
+        return StreamElement<Row>::data(std::move(batch));
+    }
+    static StreamElement<Row> order(std::int64_t user, std::int64_t ts) {
+        Row r;
+        r.values["user_id"] = clink::config::JsonValue{user};
+        r.values["order_ts"] = clink::config::JsonValue{ts};
+        r.values["sku"] = clink::config::JsonValue{std::string{"x"}};
+        Batch<Row> batch;
+        batch.emplace(std::move(r));
+        return StreamElement<Row>::data(std::move(batch));
+    }
+    static StreamElement<Row> watermark(std::int64_t ts) {
+        return StreamElement<Row>::watermark(Watermark{EventTime::from_millis(ts)});
+    }
+
+    IntervalJoinEvictionRig(Buffers buffers, const std::string& join_type) : buffers_(buffers) {
+        // The spilled-entry layout needs a spill directory and a budget.
+        if (const auto* value = std::getenv("CLINK_SQL_SPILL_DIR"))
+            previous_spill_ = value;
+        if (buffers_ == Buffers::SpilledEntries) {
+            auto pattern =
+                (std::filesystem::temp_directory_path() / "clink-ij-evict-XXXXXX").string();
+            if (::mkdtemp(pattern.data()) == nullptr)
+                throw std::runtime_error("mkdtemp failed for the spill directory");
+            spill_dir_ = pattern;
+            ::setenv("CLINK_SQL_SPILL_DIR", spill_dir_.c_str(), 1);
+        } else {
+            ::setenv("CLINK_SQL_SPILL_DIR", "", 1);
+        }
+
+        const auto* builder =
+            cluster::DagBuilderRegistry::default_instance().find("interval_join_row");
+        if (builder == nullptr)
+            throw std::runtime_error("interval_join_row Dag builder not registered");
+        clink::plugin::BuildContext build;
+        build.params = {{"left_key_column", "user_id"},
+                        {"right_key_column", "user_id"},
+                        {"left_ts_column", "click_ts"},
+                        {"right_ts_column", "order_ts"},
+                        {"left_alias", "c"},
+                        {"right_alias", "o"},
+                        {"lower_offset_ms", "-50"},
+                        {"upper_offset_ms", "200"},
+                        {"join_type", join_type},
+                        {"left_columns", "user_id,click_ts,page"},
+                        {"right_columns", "user_id,order_ts,sku"}};
+        build.uid = kUid;
+        build.spec_node_id = "join";
+        auto built = (*builder)(dag_, {std::any{left_}, std::any{right_}}, build);
+        output_ = std::any_cast<StageHandle<Row>>(built.main_handle);
+        dag_.set_runner_identity(output_.runner_index, "join", kUid);
+
+        StateBackend* backend = &memory_backend_;
+        if (buffers_ == Buffers::DeferringBackend) {
+            // No hot tier, so every read goes to the pool and is deferred.
+            deferring_backend_ =
+                std::make_unique<RemoteReadBackend>(std::make_shared<InMemoryRemotePool>(),
+                                                    /*io_threads=*/1,
+                                                    /*hot_max_bytes=*/0);
+            backend = deferring_backend_.get();
+        }
+        ctx_ = std::make_unique<RuntimeContext>(
+            operator_id_from_uid(kUid), "interval_join_row", backend, nullptr);
+        if (buffers_ == Buffers::SpilledEntries)
+            ctx_->set_memory_budget(std::make_shared<MemoryBudget>(1 << 20));
+        runner_ = std::thread(
+            [this] { dag_.runners().at(output_.runner_index).run(*ctx_, [] { return false; }); });
+    }
+
+    ~IntervalJoinEvictionRig() {
+        finish();
+        if (previous_spill_)
+            ::setenv("CLINK_SQL_SPILL_DIR", previous_spill_->c_str(), 1);
+        else
+            ::unsetenv("CLINK_SQL_SPILL_DIR");
+        if (!spill_dir_.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove_all(spill_dir_, ignored);
+        }
+    }
+
+    IntervalJoinEvictionRig(const IntervalJoinEvictionRig&) = delete;
+    IntervalJoinEvictionRig& operator=(const IntervalJoinEvictionRig&) = delete;
+
+    void left(StreamElement<Row> element) { left_.output->push(std::move(element)); }
+    void right(StreamElement<Row> element) { right_.output->push(std::move(element)); }
+
+    // Takes what the operator has emitted up to and including the watermark
+    // `ts`, appending the rows to `emitted`. False when that watermark does not
+    // arrive.
+    bool forwarded(std::int64_t ts) {
+        const bool deferring = buffers_ == Buffers::DeferringBackend;
+        const auto deadline = std::chrono::steady_clock::now() + 20s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            // With a deferring backend the operator's reads complete on another
+            // thread, and the runner takes a completed read up when it next
+            // handles an input element. An empty batch is such an element and
+            // holds no record, so it moves the operator on and changes nothing.
+            if (deferring)
+                left(StreamElement<Row>::data(Batch<Row>{}));
+            auto element = output_.output->pop_for(deferring ? 5ms : 50ms);
+            if (!element.has_value())
+                continue;
+            if (element->is_data()) {
+                take_(element->as_data());
+            } else if (element->is_watermark() && !element->as_watermark().is_idle() &&
+                       element->as_watermark().timestamp().millis() >= ts) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Ends both inputs and waits for the operator. Returns the number of rows it
+    // emitted after the last watermark a test waited for.
+    std::size_t finish() {
+        if (!runner_.joinable())
+            return 0;
+        left_.output->close();
+        right_.output->close();
+        runner_.join();
+        const auto before = emitted.size();
+        while (auto element = output_.output->try_pop()) {
+            if (element->is_data())
+                take_(element->as_data());
+        }
+        return emitted.size() - before;
+    }
+
+    // The operator's event-time timers. Read or changed only between a
+    // forwarded() that returned true and the next element pushed, when the
+    // operator is not handling a record or a watermark.
+    [[nodiscard]] TimerService& timers() { return *ctx_->timer_service(); }
+
+    [[nodiscard]] std::size_t spilled_files() const {
+        std::size_t files = 0;
+        if (!spill_dir_.empty()) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(spill_dir_))
+                files += entry.is_regular_file();
+        }
+        return files;
+    }
+
+    [[nodiscard]] std::uint64_t remote_loads() const {
+        return deferring_backend_ ? deferring_backend_->remote_loads() : 0;
+    }
+
+    std::vector<Pair> emitted;
+
+private:
+    void take_(const Batch<Row>& batch) {
+        for (const auto& rec : batch) {
+            auto id = [&](const char* column) -> std::int64_t {
+                auto it = rec.value().values.find(column);
+                if (it == rec.value().values.end() || it->second.is_null())
+                    return -1;
+                return it->second.as_int();
+            };
+            emitted.emplace_back(id("c_user_id"), id("o_user_id"));
+        }
+    }
+
+    Buffers buffers_;
+    std::filesystem::path spill_dir_;
+    std::optional<std::string> previous_spill_;
+    Dag dag_;
+    StageHandle<Row> left_{std::make_shared<Channel>(16), 0};
+    StageHandle<Row> right_{std::make_shared<Channel>(16), 0};
+    StageHandle<Row> output_;
+    InMemoryStateBackend memory_backend_;
+    std::unique_ptr<RemoteReadBackend> deferring_backend_;
+    std::unique_ptr<RuntimeContext> ctx_;
+    std::thread runner_;
+};
+
+}  // namespace
+
+// A buffered row leaves the interval join at the first watermark after which no
+// row that is still on time can match it, and not before. The join emits when
+// left.ts - right.ts lies in [lower, upper], so a left row at tl can meet right
+// rows up to tr = tl - lower, and it is dead once the watermark passes that:
+// tl < wm + lower. The left side used to be cut at tl < wm - lower, which for
+// the usual negative lower bound dropped a left row 2 x |lower| early, while
+// right rows that were on time could still match it. An inner join lost those
+// rows and an outer join padded a left row that then never joined.
+TEST(SqlRuntime, IntervalJoinKeepsALeftRowWhileAnOnTimeRightRowCanMatchIt) {
+    ensure_sql_installed_once();
+    using Rig = IntervalJoinEvictionRig;
+
+    for (const auto buffers :
+         {Rig::Buffers::InMemory, Rig::Buffers::SpilledEntries, Rig::Buffers::DeferringBackend}) {
+        for (const char* join_type : {"inner", "left_outer"}) {
+            SCOPED_TRACE(std::string{join_type} + " join, buffers " + Rig::describe(buffers));
+            const bool outer = std::string{join_type} == "left_outer";
+            Rig rig(buffers, join_type);
+
+            // User 1 clicks at 100. The merged watermark reaches 60: an order
+            // as late as 150 is still on time and matches the click (100 lies
+            // in [order - 50, order + 200] up to order = 150).
+            rig.left(Rig::click(1, 100));
+            rig.left(Rig::watermark(100));
+            rig.right(Rig::watermark(60));
+            ASSERT_TRUE(rig.forwarded(60));
+            EXPECT_TRUE(rig.emitted.empty())
+                << "nothing can be final for the click at watermark 60";
+            if (buffers == Rig::Buffers::SpilledEntries) {
+                EXPECT_GT(rig.spilled_files(), 0u) << "the click was not held as a spilled entry";
+            }
+            // The order arrives on time, at 130, and joins the click.
+            rig.right(Rig::order(1, 130));
+            // User 3 clicks at 2000. At watermark 2050 an order at 2050 is on
+            // time and would match, so the click is still held; at 2051 nothing
+            // on time can match it and an outer join pads it.
+            rig.left(Rig::click(3, 2000));
+            rig.left(Rig::watermark(2050));
+            rig.right(Rig::watermark(2050));
+            ASSERT_TRUE(rig.forwarded(2050));
+            EXPECT_EQ(rig.emitted, (std::vector<Rig::Pair>{{1, 1}}))
+                << "the click of user 1 joins its order, and user 3's is still held";
+            rig.left(Rig::watermark(2051));
+            rig.right(Rig::watermark(2051));
+            ASSERT_TRUE(rig.forwarded(2051));
+            const std::vector<Rig::Pair> final_rows =
+                outer ? std::vector<Rig::Pair>{{1, 1}, {3, -1}} : std::vector<Rig::Pair>{{1, 1}};
+            EXPECT_EQ(rig.emitted, final_rows);
+
+            EXPECT_EQ(rig.finish(), 0u) << "a row was emitted after the last watermark";
+            if (buffers == Rig::Buffers::DeferringBackend) {
+                EXPECT_GT(rig.remote_loads(), 0u)
+                    << "the buffers did not go through the deferring backend";
+            }
+        }
+    }
+}
+
+// With a deferring backend a buffered row is evicted by an event-time timer at
+// the first watermark that closes it. A left row at ts used to get its timer at
+// ts + lower + 1, to agree with the cut the left side then had, and a
+// checkpoint written by such a build holds that timer and no other for the row.
+// Restored here, the timer fires before the row is closed. The row has to stay,
+// and it still has to leave, and be padded by an outer join, at the watermark
+// that does close it.
+TEST(SqlRuntime, IntervalJoinEvictsALeftRowRestoredWithAnEarlierBuildsTimer) {
+    ensure_sql_installed_once();
+    using Rig = IntervalJoinEvictionRig;
+    using Timers = TimerService::TimerSet;
+    Rig rig(Rig::Buffers::DeferringBackend, "left_outer");
+
+    // User 1 clicks at 100: an order up to 150 can match it, so its timer sits
+    // at the first watermark past that.
+    rig.left(Rig::click(1, 100));
+    rig.left(Rig::watermark(40));
+    rig.right(Rig::watermark(40));
+    ASSERT_TRUE(rig.forwarded(40));
+    ASSERT_EQ(rig.timers().event_time_timers(), (Timers{{151, "1"}}));
+
+    // What the earlier build's checkpoint holds for this row: 100 - 50 + 1.
+    rig.timers().delete_event_time_timer(151, "1");
+    rig.timers().register_event_time_timer(51, "1");
+
+    // That timer fires at watermark 60. Nothing closes the click there, and it
+    // gets a timer where it is closed.
+    rig.left(Rig::watermark(60));
+    rig.right(Rig::watermark(60));
+    ASSERT_TRUE(rig.forwarded(60));
+    EXPECT_TRUE(rig.emitted.empty()) << "the click is still open at watermark 60";
+    EXPECT_EQ(rig.timers().event_time_timers(), (Timers{{151, "1"}}));
+
+    rig.left(Rig::watermark(150));
+    rig.right(Rig::watermark(150));
+    ASSERT_TRUE(rig.forwarded(150));
+    EXPECT_TRUE(rig.emitted.empty()) << "an order at 150 would still match the click";
+
+    rig.left(Rig::watermark(151));
+    rig.right(Rig::watermark(151));
+    ASSERT_TRUE(rig.forwarded(151));
+    EXPECT_EQ(rig.emitted, (std::vector<Rig::Pair>{{1, -1}}));
+    EXPECT_TRUE(rig.timers().event_time_timers().empty());
+
+    EXPECT_EQ(rig.finish(), 0u) << "a row was emitted after the last watermark";
+    EXPECT_GT(rig.remote_loads(), 0u) << "the buffers did not go through the deferring backend";
 }
 
 // SQLOPT-1: LEFT OUTER interval join. An unmatched left (click) row is

@@ -11366,12 +11366,12 @@ public:
         if (left_entries_.enabled()) {
             if (!wm.is_idle()) {
                 prune_entries_(left_entries_,
-                               sat_sub_(wm.timestamp().millis(), lower_offset_ms_),
+                               left_cutoff_(wm.timestamp().millis()),
                                left_keeps_unmatched_(),
                                true,
                                out);
                 prune_entries_(right_entries_,
-                               sat_sub_(wm.timestamp().millis(), upper_offset_ms_),
+                               right_cutoff_(wm.timestamp().millis()),
                                right_keeps_unmatched_(),
                                false,
                                out);
@@ -11385,23 +11385,18 @@ public:
             // maps are empty (arrivals go to KeyedState), so this is a no-op there
             // and eviction happens via the per-key event-time timers instead.
             // OUTER: null-pad unmatched rows as they are evicted, emitting them
-            // BEFORE the watermark is forwarded (their event time is <= wm).
+            // BEFORE the watermark is forwarded, so none of them is late.
             Batch<Row> null_pads;
-            // Drop left rows whose left.ts + lower_offset_ms < wm
-            // (no future right.ts >= wm can produce a match). Saturating
-            // subtraction: the end-of-stream watermark is INT64_MAX and a
-            // negative offset would overflow wm_ms - offset (signed-overflow
-            // UB); saturating to INT64_MAX prunes everything, which is the
-            // intended end-of-stream behavior.
+            // Drop the left rows no right row still to come can match, then the
+            // right rows no left row still to come can match (see left_cutoff_
+            // and right_cutoff_).
             prune_(left_working_,
-                   sat_sub_(wm_ms, lower_offset_ms_),
+                   left_cutoff_(wm_ms),
                    left_keeps_unmatched_(),
                    /*present_is_left=*/true,
                    null_pads);
-            // Drop right rows whose right.ts + upper_offset_ms < wm
-            // (no future left.ts >= wm can match).
             prune_(right_working_,
-                   sat_sub_(wm_ms, upper_offset_ms_),
+                   right_cutoff_(wm_ms),
                    right_keeps_unmatched_(),
                    /*present_is_left=*/false,
                    null_pads);
@@ -11445,9 +11440,34 @@ private:
         return out;
     }
 
-    // a - b clamped to the int64 range. Guards the watermark-minus-offset
-    // prune thresholds against signed-overflow UB when the end-of-stream
-    // watermark (INT64_MAX) meets a negative offset.
+    // The buffered rows a watermark closes are those below a cutoff per side.
+    // The join emits when left.ts - right.ts lies in [lower, upper], and a row
+    // still to come has ts >= wm, the row at the watermark itself being on time.
+    //
+    // A left row can meet right rows up to right.ts = left.ts - lower, so it is
+    // dead once wm > left.ts - lower: left.ts < wm + lower. A right row can meet
+    // left rows up to left.ts = right.ts + upper, so it is dead once
+    // wm > right.ts + upper: right.ts < wm - upper. The two differ in sign
+    // because the bounds are both measured from the right row. The end-of-stream
+    // watermark closes every row, whatever the bounds.
+    std::int64_t left_cutoff_(std::int64_t wm_ms) const {
+        return wm_ms == INT64_MAX ? INT64_MAX : sat_add_(wm_ms, lower_offset_ms_);
+    }
+    std::int64_t right_cutoff_(std::int64_t wm_ms) const {
+        return wm_ms == INT64_MAX ? INT64_MAX : sat_sub_(wm_ms, upper_offset_ms_);
+    }
+    // The first watermark that closes a buffered row, which is where its
+    // eviction timer goes on the async path: one past the last watermark at
+    // which a row still to come could match it.
+    std::int64_t left_evict_at_(std::int64_t ts) const {
+        return sat_add_(sat_sub_(ts, lower_offset_ms_), 1);
+    }
+    std::int64_t right_evict_at_(std::int64_t ts) const {
+        return sat_add_(sat_add_(ts, upper_offset_ms_), 1);
+    }
+
+    // a - b clamped to the int64 range. Guards the cutoffs and the timer times
+    // against signed-overflow UB at extreme timestamps and offsets.
     static std::int64_t sat_sub_(std::int64_t a, std::int64_t b) {
         if (b < 0 && a > INT64_MAX + b) {
             return INT64_MAX;
@@ -11458,8 +11478,7 @@ private:
         return a - b;
     }
 
-    // a + b clamped to the int64 range (guards the eviction-timer time ts + offset
-    // + 1 against signed-overflow UB for extreme timestamps / offsets).
+    // a + b clamped to the int64 range, for the same reason.
     static std::int64_t sat_add_(std::int64_t a, std::int64_t b) {
         if (b > 0 && a > INT64_MAX - b) {
             return INT64_MAX;
@@ -11705,15 +11724,14 @@ private:
         vec.resize(w);
     }
 
-    // Register an eviction timer (keyed by the join key) at a buffered row's
-    // eviction point + 1 tick, so the timer fires strictly after the sync cutoff
-    // (which evicts ts + offset < wm). left rows evict at ts + lower; right at
-    // ts + upper. Over-registration across a key is harmless: the fire re-derives
-    // the eviction cutoff from the due timers and drops exactly the sync set.
-    void register_evict_timer_(std::int64_t ts, std::int64_t offset, const std::string& key) {
+    // Register an eviction timer (keyed by the join key) at the first watermark
+    // that closes a buffered row: left_evict_at_ or right_evict_at_ of its ts.
+    // Registering a time a key already has is a no-op, and the fire evicts by
+    // the watermark it answers, so it drops exactly the set the sync scan does.
+    void register_evict_timer_(std::int64_t at, const std::string& key) {
         auto* rt = this->runtime();
         if (rt != nullptr) {
-            rt->timer_service()->register_event_time_timer(sat_add_(sat_add_(ts, offset), 1), key);
+            rt->timer_service()->register_event_time_timer(at, key);
         }
     }
 
@@ -11729,7 +11747,7 @@ private:
         }
         const std::int64_t ts = *ts_opt;
         std::string key = key_string(l, left_key_column_);
-        register_evict_timer_(ts, lower_offset_ms_, key);
+        register_evict_timer_(left_evict_at_(ts), key);
         auto kv_l = kv_left_();
         auto kv_r = kv_right_();
         auto factory = [this, kv_l, kv_r, l, ts, key, &out]() mutable -> async::Task<void> {
@@ -11767,7 +11785,7 @@ private:
         }
         const std::int64_t ts = *ts_opt;
         std::string key = key_string(r, right_key_column_);
-        register_evict_timer_(ts, upper_offset_ms_, key);
+        register_evict_timer_(right_evict_at_(ts), key);
         auto kv_l = kv_left_();
         auto kv_r = kv_right_();
         auto factory = [this, kv_l, kv_r, r, ts, key, &out]() mutable -> async::Task<void> {
@@ -11798,30 +11816,39 @@ private:
     }
 
     // Async eviction fire: one point-read of the due key's two buffers, evict
-    // every row past its window, null-pad unmatched kept-side (OUTER) rows, write
-    // back. `timestamps` are this key's due eviction-timer times (ascending, all
-    // <= the firing watermark); the largest acts as the watermark for the cutoff -
-    // it selects exactly the rows the sync watermark scan would evict, because a
-    // row is due iff its eviction timer (ts + offset + 1) is <= it.
+    // every row the watermark has closed, null-pad unmatched kept-side (OUTER)
+    // rows, write back. `timestamps` are this key's due eviction-timer times
+    // (ascending, all <= the firing watermark). The cutoffs come from the
+    // watermark itself, as on the sync path, so the fire drops the rows the sync
+    // scan would, whichever of the key's timers brought it here.
     async::Task<void> on_event_time_timers_async(std::vector<std::int64_t> timestamps,
                                                  std::string key,
                                                  Emitter<Row>& out) override {
         if (timestamps.empty()) {
             co_return;
         }
-        const std::int64_t bound = timestamps.back();
         auto kv_l = kv_left_();
         auto kv_r = kv_right_();
         auto left = (co_await kv_l.get_async(key)).value_or(std::vector<Buffered>{});
         auto right = (co_await kv_r.get_async(key)).value_or(std::vector<Buffered>{});
+        // The watermark this fire answers. The timer service records it as it
+        // hands out the due timers; the largest due timer, which is never above
+        // it, stands in where the service has none.
+        std::int64_t wm_ms = timestamps.back();
+        if (auto* rt = this->runtime(); rt != nullptr) {
+            if (const auto current = rt->timer_service()->current_watermark();
+                current.has_value() && *current > wm_ms) {
+                wm_ms = *current;
+            }
+        }
         Batch<Row> null_pads;
         evict_side_(left,
-                    sat_sub_(bound, lower_offset_ms_),
+                    left_cutoff_(wm_ms),
                     left_keeps_unmatched_(),
                     /*present_is_left=*/true,
                     null_pads);
         evict_side_(right,
-                    sat_sub_(bound, upper_offset_ms_),
+                    right_cutoff_(wm_ms),
                     right_keeps_unmatched_(),
                     /*present_is_left=*/false,
                     null_pads);
@@ -11830,6 +11857,20 @@ private:
         }
         kv_l.put(key, left);
         kv_r.put(key, right);
+        // A left row that outlives this fire needs a timer at its own eviction
+        // point. A row this build buffered has one, and registering it again is
+        // a no-op. A row restored from a checkpoint written while the left side
+        // was cut at wm - lower has only a timer at ts + lower + 1, which for a
+        // negative lower bound is earlier than its eviction point and may be
+        // the one that has just fired. Without this it would stay in state, and
+        // an outer join would never pad it, once its key went quiet.
+        if (!left.empty()) {
+            std::int64_t earliest = left.front().ts;
+            for (const auto& row : left) {
+                earliest = std::min(earliest, row.ts);
+            }
+            register_evict_timer_(left_evict_at_(earliest), key);
+        }
         co_return;
     }
 

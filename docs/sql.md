@@ -561,6 +561,12 @@ SELECT * FROM clicks c JOIN impressions i
                      AND i.imp_ts + INTERVAL '10' SECOND;
 ```
 
+A row is held until the watermark shows that no row still to come on the other
+side can fall inside its band. Here a click at `t` waits for impressions up to
+`t + 5 s`, and an impression at `t` waits for clicks up to `t + 10 s`. A
+`LEFT`, `RIGHT` or `FULL` interval join pads an unmatched row with NULLs at the
+watermark that closes it, not before.
+
 **Lookup (enrichment) join.** The right table is a dimension declared
 `WITH (connector='lookup', function='<registered_fn>')`, resolved per row:
 
