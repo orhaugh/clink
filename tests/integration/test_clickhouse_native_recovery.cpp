@@ -1026,7 +1026,12 @@ void ClickHouseNativeRecovery::bounded_final_checkpoint_outage() {
     const SinkReport sink = parse_sink_report(worker_logs(*cluster));
     report(l, spent, sink, "outage_ms=" + std::to_string(outage_ms));
     expect_no_loss(l);
-    EXPECT_GT(outage_ms, 10'000) << "the outage was not longer than the final checkpoint's bound";
+    // The bound's clock starts when the final checkpoint does, and this one
+    // only once the dropped INSERT has been seen and the proxy told to refuse,
+    // a poll later. So the outage measured here is the bound less that lead:
+    // it came to 9,958 and 9,981 ms once a restart no longer waited out a
+    // pause. That the restart was the bound's is the log line asserted below.
+    EXPECT_GT(outage_ms, 9'000) << "the outage did not last the final checkpoint's bound";
     EXPECT_EQ(spent, 1U) << "the final checkpoint held past its bound should cost one restart";
     EXPECT_GE(
         count_in_workers(*cluster, "source EOS final checkpoint did not commit within timeout"), 1U)
