@@ -65,6 +65,11 @@ enum class JsonDecodeErrorPolicy : std::uint8_t {
 [[nodiscard]] JsonDecodeErrorPolicy json_decode_error_policy(std::string_view value,
                                                              std::string_view who);
 
+// Why the row decode refused `payload`, in words: the JSON reader's own message
+// for a document it cannot read, or what the document is when it is no object.
+// Never the payload itself.
+[[nodiscard]] std::string why_json_is_not_a_row(std::string_view payload);
+
 // The part of a JSON bridge that handles a record its decode refused. The two
 // bridges share it, so the columnar decoder's row fallback and the plain row
 // bridge treat every refused record alike.

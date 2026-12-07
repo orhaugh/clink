@@ -71,6 +71,10 @@ std::string why_not_a_row(std::string_view payload) {
 
 }  // namespace
 
+std::string why_json_is_not_a_row(std::string_view payload) {
+    return why_not_a_row(payload);
+}
+
 JsonDecodeErrorPolicy json_decode_error_policy(std::string_view value, std::string_view who) {
     if (value == "fail") {
         return JsonDecodeErrorPolicy::Fail;

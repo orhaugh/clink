@@ -42,6 +42,7 @@
 #include "clink/connectors/parquet_source.hpp"
 #include "clink/core/hash_map.hpp"
 #include "clink/http/http_client.hpp"
+#include "clink/metrics/connector_metrics.hpp"
 #include "clink/operators/agg_function_registry.hpp"
 #include "clink/operators/async_lookup_operator.hpp"
 #include "clink/operators/columnar_row_filter_operator.hpp"
@@ -13155,6 +13156,51 @@ void install(clink::plugin::PluginRegistry& reg) {
             auto format = with_declared_numeric_columns(
                 row_json_text_format_projected(std::move(decimals), std::move(projected)),
                 parse_row_schema(ctx.param_or("schema_columns")));
+            // A line the decode cannot read goes the way the table's
+            // on_decode_error says, as it does on the connectors that decode
+            // through the JSON bridge: 'drop' (the default) skips it, counts it
+            // and says so in the log, and 'fail' stops the job. It used to be
+            // skipped with no count and no word, so a file with a broken line
+            // gave a result short of rows and nothing to say why.
+            {
+                const auto policy = json_decode_error_policy(
+                    ctx.param_or("on_decode_error", "drop"), "file_json_source");
+                auto reported = std::make_shared<std::atomic<std::uint64_t>>(0);
+                format.decode = [decode = std::move(format.decode), policy, path, reported](
+                                    std::string_view line) -> std::optional<Row> {
+                    auto row = decode(line);
+                    if (row.has_value() ||
+                        line.find_first_not_of(" \t\r\n") == std::string_view::npos) {
+                        return row;  // a row, or a blank line, which carries none
+                    }
+                    const std::string what =
+                        "a line of " + path + " (" + std::to_string(line.size()) +
+                        " bytes) is not a JSON object the row decoder can read: " +
+                        why_json_is_not_a_row(line);
+                    if (policy == JsonDecodeErrorPolicy::Fail) {
+                        throw std::runtime_error(
+                            "file_json_source: " + what +
+                            ". on_decode_error='fail' stops here; set on_decode_error='drop' on "
+                            "the table to skip such lines");
+                    }
+                    clink::metrics::connector::dropped_events_inc("file_json_source");
+                    // The first few are named; after that the metric carries the count.
+                    constexpr std::uint64_t kNamed = 5;
+                    const auto seen = reported->fetch_add(1, std::memory_order_relaxed);
+                    if (seen < kNamed) {
+                        clink::log::warn("file_json_source",
+                                         "skipped: " + what +
+                                             ". Set on_decode_error='fail' on the table to stop "
+                                             "the job on such a line instead");
+                    } else if (seen == kNamed) {
+                        clink::log::warn("file_json_source",
+                                         "more lines of " + path +
+                                             " are being skipped; each is counted in "
+                                             "clink_connector_dropped_events_total");
+                    }
+                    return std::nullopt;
+                };
+            }
             std::error_code dir_ec;
             if (std::filesystem::is_directory(path, dir_ec)) {
                 return read_on_first_subtask<Row>(

@@ -31,6 +31,7 @@
 #include "clink/config/json.hpp"
 #include "clink/embed/embedded_engine.hpp"
 #include "clink/fault/fault_injection.hpp"
+#include "clink/metrics/connector_metrics.hpp"
 #include "clink/runtime/log_buffer.hpp"
 #include "clink/sql/catalog.hpp"
 #include "clink/sql/script_runner.hpp"
@@ -321,6 +322,75 @@ TEST(EmbeddedEngine, AOneColumnInsertAndASelectOfTextLinesBothPrint) {
         std::sort(written.begin(), written.end());
         std::sort(lines.begin(), lines.end());
         EXPECT_EQ(lines, written);
+    }
+    fs::remove(in_path);
+    fs::remove(cap_path);
+}
+
+// A line of a JSON file the decode cannot read is skipped and counted under
+// the default, and stops the job under on_decode_error='fail', which names the
+// file and why. It used to be skipped with no count and no word. A blank line
+// carries no row and is neither.
+TEST(EmbeddedEngine, AFileLineThatIsNotJsonIsCountedOrStopsTheJob) {
+    const auto tag = std::to_string(::getpid());
+    const auto in_path = fs::temp_directory_path() / ("clink_embed_badline_in_" + tag + ".ndjson");
+    const auto cap_path = fs::temp_directory_path() / ("clink_embed_badline_out_" + tag + ".txt");
+    fs::remove(in_path);
+    fs::remove(cap_path);
+    write_lines(
+        in_path,
+        {R"({"user_id":1,"amount":10})", "not json", "", "[1,2]", R"({"user_id":2,"amount":20})"});
+    auto dropped = [] {
+        return clink::MetricsRegistry::global()
+            .counter(clink::metrics::connector_metric_name(
+                "dropped_events_total", "file_json_source", "source"))
+            .value();
+    };
+    auto ddl = [&](const std::string& extra) {
+        return "CREATE TABLE orders (user_id BIGINT, amount BIGINT) WITH (connector='file', "
+               "format='json', path='" +
+               in_path.string() + "'" + extra + ");";
+    };
+    {
+        const auto before = dropped();
+        clink::embed::EngineOptions opts;
+        std::ostringstream err;
+        opts.err = &err;
+        clink::embed::EmbeddedEngine engine{std::move(opts)};
+        int rc = -1;
+        bool ok = false;
+        {
+            CaptureStdoutToFile cap(cap_path);
+            rc = engine.execute_script(ddl("") + "SELECT user_id, amount FROM orders");
+            ok = (rc == 0) && engine.await_all();
+        }
+        ASSERT_EQ(rc, 0) << err.str();
+        ASSERT_TRUE(ok) << err.str();
+        EXPECT_EQ(read_lines(cap_path).size(), 2u);
+        EXPECT_EQ(dropped(), before + 2) << "the malformed line and the array, not the blank one";
+    }
+    {
+        clink::embed::EngineOptions opts;
+        std::ostringstream err;
+        opts.err = &err;
+        clink::embed::EmbeddedEngine engine{std::move(opts)};
+        int rc = -1;
+        bool ok = true;
+        {
+            CaptureStdoutToFile cap(cap_path);
+            rc = engine.execute_script(ddl(", on_decode_error='fail'") +
+                                       "SELECT user_id, amount FROM orders");
+            ok = (rc == 0) && engine.await_all();
+        }
+        EXPECT_FALSE(ok) << "a job that met a line it cannot read under 'fail' finished";
+        std::string errors = err.str();
+        for (const auto& e : engine.errors()) {
+            errors += e + "\n";
+        }
+        EXPECT_NE(errors.find(in_path.string()), std::string::npos) << errors;
+        EXPECT_NE(errors.find("is not a JSON object the row decoder can read"), std::string::npos)
+            << errors;
+        EXPECT_EQ(errors.find("not json"), std::string::npos) << "the payload is not repeated";
     }
     fs::remove(in_path);
     fs::remove(cap_path);
