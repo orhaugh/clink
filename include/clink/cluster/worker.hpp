@@ -59,6 +59,18 @@ private:
 // error; otherwise the task is reported as a clean finish.
 using RoleHandler = std::function<void(const DeploymentTask& task)>;
 
+// The key-group range a restoring subtask narrows its keyed state to: the
+// task's own range when the deploy names a rescale parent, whose snapshot the
+// subtask keeps its share of, and the whole key space otherwise.
+//
+// A subtask restoring its own snapshot holds no other subtask's keyed entries
+// and keeps every one it wrote. An entry's stored key group is the hash of the
+// state's own key bytes, which is not always the group its record was routed
+// by: a window operator keys an entry by (window start, key). Narrowing that
+// restore to the subtask's range dropped open windows on a plain restart. An
+// unset range ({0, 0}) is the whole key space as well.
+[[nodiscard]] KeyGroupRange restore_key_group_narrowing(const DeploymentTask& task) noexcept;
+
 // Worker is the cluster's worker side. Each worker:
 //   1. Connects to the Coordinator on (host, port) and sends Register.
 //   2. Reads Deploy messages and dispatches each task either to the

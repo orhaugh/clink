@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -15,6 +16,7 @@
 #include "clink/operators/tumbling_window_operator.hpp"
 #include "clink/runtime/dag.hpp"
 #include "clink/runtime/job_config.hpp"
+#include "clink/runtime/key_groups.hpp"
 #include "clink/runtime/local_executor.hpp"
 #include "clink/state/in_memory_state_backend.hpp"
 
@@ -179,4 +181,112 @@ TEST(WindowRecovery, AggregationContinuesAfterRestart) {
     EXPECT_EQ(b_first, 23);
     EXPECT_EQ(a_late, 100);
     EXPECT_EQ(results.size(), 3u);
+}
+
+// A subtask restoring its own snapshot keeps every window it checkpointed.
+//
+// The cluster gives each keyed subtask its key-group range as the restore
+// filter (JobConfig::restore_key_group_filter), a restore at the same
+// parallelism included, and a backend keeps a keyed entry only when the entry's
+// own key group falls in that range. The keyed shuffle routes a record by the
+// key group of its key. The window operator files its entries under
+// pair(window start, key), whose bytes hash to a different key group than the
+// key's own.
+TEST(WindowRecovery, ASubtaskRestoringItsOwnSnapshotKeepsEveryOpenWindow) {
+    using KV = std::pair<std::int64_t, int>;
+    using Out = std::pair<std::int64_t, std::int64_t>;
+
+    // The keys the first of two subtasks owns: those the keyed shuffle routes
+    // to it, by the key group of the key's bytes.
+    const KeyGroupRange own{KeyGroup{0}, KeyGroup{64}};
+    std::vector<std::int64_t> keys;
+    for (std::int64_t k = 0; keys.size() < 40; ++k) {
+        const auto bytes = int64_codec().encode(k);
+        if (own.contains(
+                key_group_for_key(std::span<const std::byte>{bytes.data(), bytes.size()}))) {
+            keys.push_back(k);
+        }
+    }
+
+    auto make_window = [] {
+        auto window = std::make_shared<TumblingWindowOperator<std::int64_t, int, std::int64_t>>(
+            1000ms,
+            []() -> std::int64_t { return 0; },
+            [](const std::int64_t& acc, const int& v) { return acc + v; },
+            int64_codec(),
+            int64_codec());
+        window->set_uid("own-snapshot-windows");
+        return window;
+    };
+
+    // First run: one record per key in window [0, 1000), then a snapshot with
+    // every window open.
+    auto backend1 = std::make_shared<InMemoryStateBackend>();
+    std::vector<Record<KV>> first;
+    for (const auto k : keys) {
+        first.push_back(Record<KV>{KV{k, 1}, EventTime{100}});
+    }
+    auto source1 = std::make_shared<HoldingVectorSource<KV>>(std::move(first));
+    auto window1 = make_window();
+    auto sink1 = std::make_shared<CollectingSink<Out>>();
+    Dag dag1;
+    auto h0 = dag1.add_source<KV>(source1);
+    auto h1 = dag1.add_operator<KV, Out>(h0, window1);
+    dag1.add_sink<Out>(h1, sink1);
+    JobConfig cfg1;
+    cfg1.state_backend = backend1;
+    LocalExecutor exec1(std::move(dag1), std::move(cfg1));
+    exec1.start();
+    source1->wait_for_emit();
+    const OperatorId window_op_id = window1->id();
+    auto count_keys = [&] {
+        std::size_t n = 0;
+        backend1->scan(window_op_id, [&](auto, auto) { ++n; });
+        return n;
+    };
+    for (int i = 0; i < 500 && count_keys() < keys.size(); ++i) {
+        std::this_thread::sleep_for(2ms);
+    }
+    ASSERT_EQ(count_keys(), keys.size()) << "the window operator did not write its open windows";
+    Snapshot snap = backend1->snapshot(CheckpointId{1});
+    exec1.cancel();
+    exec1.await_termination();
+    EXPECT_TRUE(sink1->collected().empty());
+
+    // Second run: the subtask restores its own snapshot as the cluster has it
+    // do, and each key gets one more record in the same window.
+    auto backend2 = std::make_shared<InMemoryStateBackend>();
+    std::vector<Record<KV>> second;
+    for (const auto k : keys) {
+        second.push_back(Record<KV>{KV{k, 10}, EventTime{200}});
+    }
+    auto source2 = std::make_shared<VectorSource<KV>>(std::move(second));
+    auto window2 = make_window();
+    auto sink2 = std::make_shared<CollectingSink<Out>>();
+    Dag dag2;
+    auto h0_2 = dag2.add_source<KV>(source2);
+    auto h1_2 = dag2.add_operator<KV, Out>(h0_2, window2);
+    dag2.add_sink<Out>(h1_2, sink2);
+    ASSERT_EQ(window1->id(), window2->id());
+    JobConfig cfg2;
+    cfg2.state_backend = backend2;
+    cfg2.restore_from = std::move(snap);
+    cfg2.restore_key_group_filter = own;
+    cfg2.restore_keeps_key_groups = true;
+    LocalExecutor exec2(std::move(dag2), std::move(cfg2));
+    exec2.run();
+
+    std::size_t whole = 0;
+    std::size_t lost_the_first_run = 0;
+    for (const auto& [k, sum] : sink2->collected()) {
+        if (sum == 11) {
+            ++whole;
+        } else if (sum == 10) {
+            ++lost_the_first_run;
+        }
+    }
+    EXPECT_EQ(sink2->collected().size(), keys.size());
+    EXPECT_EQ(lost_the_first_run, 0u)
+        << "windows whose first-run record was not restored, of " << keys.size();
+    EXPECT_EQ(whole, keys.size());
 }

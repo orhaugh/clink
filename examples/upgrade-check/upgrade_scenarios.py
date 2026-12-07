@@ -40,7 +40,12 @@ QUICK = os.environ.get("QUICK") == "1"
 ONLY = {s for s in os.environ.get("ONLY", "").split(",") if s}
 
 QUICK_SET = {"control", "wrong-aggregate", "lost-timers", "schema", "uid-changed",
-             "source-uid-changed", "wrong-digest", "timeout", "agreeing-and-wrong"}
+             "source-uid-changed", "wrong-digest", "timeout", "agreeing-and-wrong",
+             "windows-outside-range"}
+
+# The engine's key-group count (kNumKeyGroups): a keyed record goes to the
+# subtask `key group * parallelism // KEY_GROUPS`.
+KEY_GROUPS = 128
 
 
 def head(job="upgrade_check_job"):
@@ -95,12 +100,12 @@ class Qualification:
         return ["--%s-clink=%s" % (role, b["clink"]), "--%s-node=%s" % (role, b["node"]),
                 "--%s-job=%s" % (role, b["job"])]
 
-    def record(self, name, baseline):
+    def record(self, name, baseline, test=TEST):
         if name in self.evidence:
             return self.evidence[name]
         out = os.path.join(WORK, "evidence", name)
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        code, secs = self.audit(["record", "--test=%s" % TEST, "--out=%s" % out,
+        code, secs = self.audit(["record", "--test=%s" % test, "--out=%s" % out,
                                  "--tools-clink=%s" % head()["clink"]] +
                                 self.builds_args("baseline", baseline), "record-" + name)
         if not os.path.isfile(os.path.join(out, "evidence.json")):
@@ -206,6 +211,35 @@ def fixture_forgets_restore():
                 "os.execv(real, [real] + args)\n" % head()["clink"])
     os.chmod(p, 0o755)
     return dict(head(), clink=p)
+
+
+def test_with_savepoint_after(segment):
+    """The test definition with its savepoint taken after another segment."""
+    with open(TEST) as f:
+        t = json.load(f)
+    t["input"]["savepoint_after_segment"] = segment
+    p = os.path.join(WORK, "fixtures", "test-savepoint-after-%d.json" % segment)
+    with open(p, "w") as f:
+        json.dump(t, f, indent=1)
+    return p
+
+
+def key_groups_outside_their_subtask(evidence, graph_id):
+    """Of the key groups a graph operator's subtasks hold keyed entries under
+    at the savepoint, how many the keyed shuffle routes to another subtask,
+    and how many there are: (outside, held), from the evidence's dataset."""
+    with open(os.path.join(evidence, "checkpoint", "dataset.json")) as f:
+        parts = [p for p in json.load(f)["participants"]
+                 if (p.get("operator") or {}).get("graph_id") == graph_id]
+    outside = held = 0
+    for p in parts:
+        for op in p["operators"]:
+            for item in filter(None, op["key_groups"].split(",")):
+                first, _, last = item.partition("-")
+                for group in range(int(first), int(last or first) + 1):
+                    held += 1
+                    outside += group * len(parts) // KEY_GROUPS != p["operator"]["subtask"]
+    return outside, held
 
 
 def copy_evidence(ev, name):
@@ -342,6 +376,27 @@ def scenarios(q):
         code, r, _ = q.check("string-timer-keys", evv, B, B)
         q.outcome("string-timer-keys", code, r, 0, {"restore.candidate": "passed",
                                                     "reference.candidate": "passed"})
+
+    if run("windows-outside-range"):
+        # A window's entry is filed under the key group of (window start,
+        # account), not the account's own. At the savepoint the test
+        # definition takes, every open window's entry happens to fall in its
+        # subtask's range; three segments in, none does. A restore that
+        # narrowed a subtask's own snapshot to its range started those windows
+        # empty; a subtask restoring its own snapshot now keeps every entry.
+        print("windows-outside-range: open windows filed outside their subtask's key-group range")
+        T = test_with_savepoint_after(3)
+        evw = q.record("windows-outside-range", H, test=T)
+        q.expect("windows-outside-range", "record exit", 0, evw[2], evw[2] == 0)
+        outside, held = key_groups_outside_their_subtask(evw[0], "windows")
+        q.expect("windows-outside-range", "the savepoint holds windows outside their subtask's range",
+                 "at least one key group", "%d of %d key groups" % (outside, held), outside > 0)
+        code, r, _ = q.check("windows-outside-range", evw, H, H, test=T)
+        q.outcome("windows-outside-range", code, r, 0, {"restore.baseline": "passed",
+                                                        "restore.candidate": "passed",
+                                                        "recovery.candidate": "passed",
+                                                        "behaviour.output": "passed",
+                                                        "reference.candidate": "passed"})
 
     if run("fresh-run"):
         print("fresh-run: a candidate whose submission forgets the restore")

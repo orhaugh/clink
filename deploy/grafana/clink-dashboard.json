@@ -151,7 +151,7 @@
     {
       "type": "timeseries",
       "title": "Restore keys dropped",
-      "description": "Keys outside the restoring subtask's key-group range are dropped BY DESIGN during rescale; outside a rescale a non-zero value is state loss in progress.",
+      "description": "Only a restore that names a parent (a rescale) narrows. Keys outside the restoring subtask's key-group range are dropped BY DESIGN at a scale-up; at a scale-down, or for an operator a rescale left at its own parallelism, a non-zero value is state loss.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 6, "w": 12, "x": 0, "y": 27 },
       "targets": [{ "expr": "increase(clink_state_restore_keys_dropped_total[1h])", "legendFormat": "{{backend}}" }]

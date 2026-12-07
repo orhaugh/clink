@@ -45,6 +45,7 @@ v0.15.0 at bbd63094 is the baseline of the `prior-release` scenario. `run.sh` bu
 | `agreeing-and-wrong` | `wrong_aggregate`, twice | `record` flags the baseline's output against the reference; the check exits 1 with `behaviour.*` passed and `reference.candidate` failed: two builds that agree and are both wrong |
 | `memory-windows` | the variant, twice | exit 0: the windows open at the savepoint survive the restore (until this release they were held in memory and lost, and this scenario failed like `agreeing-and-wrong`) |
 | `string-timer-keys` | the variant, twice | exit 0: timers keyed as text survive the restore (until this release about half were dropped, and this scenario failed like `memory-windows`) |
+| `windows-outside-range` | this build, twice, with the savepoint taken after segment 3 | exit 0: every window open at that savepoint is filed under a key group outside its subtask's range, which the scenario reads from the evidence's dataset, and all of them survive the restore (up to v0.16.2 a subtask restoring its own snapshot kept only the entries inside its range, and these windows started empty) |
 | `fresh-run` | this build, a `clink` that drops `--restore-from-dir` | exit 1, `restore.candidate` names the position a fresh start holds |
 | `wrong-digest`, `truncated-evidence`, `other-test` | this build, twice | exit 1, `evidence.integrity` failed, no build ran |
 | `unsupported-version` | this build, twice | exit 3, `evidence.integrity` unsupported |

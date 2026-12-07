@@ -272,23 +272,35 @@ that retrying the same binary/configuration is not progress.
 
 `increase(clink_state_restore_keys_dropped_total[15m]) > 0`
 
-A restore loaded keyed entries whose key group falls outside the subtask's assigned
-range and discarded them.
+A restore loaded keyed entries whose key group falls outside the range the subtask was
+given and discarded them.
 
-**During a rescale this is correct and expected.** When an operator resizes, each new
-subtask reads a parent snapshot covering a wider key range than it owns and narrows
-it. The log says as much: `during a rescale that is correct`.
+**Only a restore that names a parent narrows.** That is a rescale, or a restart whose
+restore point is still a pre-rescale checkpoint. A subtask restoring its own snapshot
+is given the whole key space and discards nothing, so a plain restart, a failover or
+a savepoint restore does not move this counter on a Worker and job module later than
+v0.16.2. Those up to it narrowed every restore: if the counter moves with no rescale
+in play, check both versions.
 
-**Outside a rescale it is not.** It means a subtask restored a snapshot that does not
-belong to it, and the records for those keys are gone from its state. Check whether
-the job was rescaled recently and restarted from a PRE-rescale checkpoint - subtask
-directories are addressed by a job-global index, and that index is not stable across
-a topology change. That specific hole is fixed (F63), but the class is worth
-recognising: if state appears in the wrong subtask, suspect index reuse. A restore from
-a savepoint taken at a different subtask layout is the same class; a submit refuses it
-when the checkpoint's marker records its participants (see "refusing to restore
-checkpoint N" below), so seeing this alert after one means the marker was missing or
-ambiguous, or the two layouts happen to share an index set.
+**At a scale-up it is expected.** Each new subtask reads a parent snapshot covering a
+wider key range than it owns and keeps its share; its siblings keep the rest. The log
+says as much: `At a scale-up that is correct`.
+
+**At a scale-down, or for an operator a replan left at its own parallelism, it is
+state loss.** Those subtasks read every snapshot their range covers, so no entry
+should fall outside it. One that does was filed under another key group than the one
+its records are routed by: an open window of a DataStream window operator (a known
+issue, see [fault tolerance](fault-tolerance-and-rescale.md#guarantees-and-caveats)), an
+operator keyed by the string `identity` extractor, or an operator keeping keyed state
+on a stream that was never key-partitioned. At a scale-up the same entries are among
+the discarded ones and cannot be told apart by the count.
+
+**It no longer signals a restore under the wrong layout.** A submit-time restore
+reads each subtask's own index and is not narrowed, so a snapshot that belongs to
+another subtask is kept whole. The guards for that are the submit's layout check (see
+"refusing to restore checkpoint N" below), which compares subtask indices and so does
+not tell apart two layouts that share an index set, and the restore verdict, which
+refuses state no subtask of the job runs.
 
 ---
 
@@ -406,7 +418,8 @@ The checkpoint's `COMPLETED` marker records which subtask indices took it, and t
 as submitted plans a different set. State is restored by job-global subtask index, so
 restoring anyway would hand operators each other's state - which is what happened
 before this check, with a worker's `restore discarded N keyed entries` warning
-(`ClinkRestoreDiscardedKeyedState`) as the only trace.
+(`ClinkRestoreDiscardedKeyedState`) as the only trace, a warning such a restore no
+longer raises.
 
 **Look at:** the two counts and index ranges in the message, and the marker it read:
 the `subtasks=` line of `<restore dir>/_jobs/<job>/COMPLETED-<id>`, or of

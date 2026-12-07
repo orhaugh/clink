@@ -445,6 +445,17 @@ bool registers_source_injectors(const OperatorChainSpec& chain) {
 
 }  // namespace
 
+KeyGroupRange restore_key_group_narrowing(const DeploymentTask& task) noexcept {
+    KeyGroupRange range{};
+    const bool parent_named = task.restore_from_subtask_idx != kRestoreFromSelf;
+    const bool range_set = !(task.key_group_first == 0 && task.key_group_last == 0);
+    if (parent_named && range_set) {
+        range.first = static_cast<KeyGroup>(task.key_group_first);
+        range.last = static_cast<KeyGroup>(task.key_group_last);
+    }
+    return range;
+}
+
 void register_builtin_joins(RunnerRegistry& rr) {
     rr.register_join(/*type=*/"int64_int64_match_join",
                      /*in1=*/std::string{kChannelInt64},
@@ -2915,11 +2926,12 @@ void Worker::run_generic_subtask_(JobId job_id,
             const std::uint32_t rescale_parent_idx = task.restore_from_subtask_idx;
             const std::uint32_t rescale_parent_count =
                 task.restore_from_parent_count == 0 ? 1 : task.restore_from_parent_count;
-            clink::KeyGroupRange kg_filter{};
-            if (!(task.key_group_first == 0 && task.key_group_last == 0)) {
-                kg_filter.first = static_cast<clink::KeyGroup>(task.key_group_first);
-                kg_filter.last = static_cast<clink::KeyGroup>(task.key_group_last);
-            }
+            // The range narrows a restore only when a parent is named
+            // (restore_key_group_narrowing). The runner context carries it
+            // across the plugin boundary, so leaving it wide for a subtask
+            // restoring its own snapshot also stops a job module built before
+            // this rule from narrowing.
+            const clink::KeyGroupRange kg_filter = restore_key_group_narrowing(task);
             RunnerContext rctx{
                 .in_bridges = in_bridges,
                 .output_groups = resolved_groups,

@@ -280,14 +280,15 @@ void InMemoryStateBackend::restore(const Snapshot& snap, const KeyGroupRange& kg
             if (apply_filter && klen > 0 && static_cast<KeyGroup>(kptr[0]) < kNumKeyGroups) {
                 const auto kg = static_cast<KeyGroup>(kptr[0]);
                 if (!kg_filter.contains(kg)) {
-                    // Counted, not merely skipped. During a rescale this is
+                    // Counted, not merely skipped. At a scale-up this is
                     // correct and expected - a subtask reads a parent's
-                    // snapshot and keeps its own share. Outside one it is
-                    // state loss: the entry was written by a subtask that did
-                    // not own its key group, so no subtask will ever restore
-                    // it. The caller knows which case it is; this only has to
-                    // make the number visible rather than discard it in
-                    // silence, which is how F38 hid.
+                    // snapshot and keeps its own share. Otherwise it is state
+                    // loss: the entry was filed under a key group no subtask
+                    // reading this snapshot is given, so none restores it. The
+                    // caller knows which case it is, and narrows only a
+                    // restore that names a parent; this only has to make the
+                    // number visible rather than discard it in silence, which
+                    // is how F38 hid.
                     ++dropped_out_of_range;
                     continue;
                 }
@@ -333,12 +334,15 @@ void InMemoryStateBackend::restore(const Snapshot& snap, const KeyGroupRange& kg
                              "assigned range [" +
                              std::to_string(static_cast<unsigned>(kg_filter.first)) + ", " +
                              std::to_string(static_cast<unsigned>(kg_filter.last)) +
-                             "). During a rescale that is correct - a subtask keeps only its "
-                             "share of a parent's snapshot. Outside one it is state LOSS: those "
-                             "entries were written by a subtask that did not own their key group, "
-                             "so no subtask will restore them, and this job has resumed with a "
-                             "hole in its state. The usual cause is an operator keeping keyed "
-                             "state on a stream that was never key-partitioned.");
+                             "). At a scale-up that is correct - a subtask keeps only its "
+                             "share of a parent's snapshot and its siblings keep the rest. It is "
+                             "state LOSS when no sibling's range holds the entry: it was filed "
+                             "under another key group than the one its records are routed by (a "
+                             "window operator's entries, keyed by the window's start and the key "
+                             "together, or a key the shuffle hashes another way), or by an "
+                             "operator keeping keyed state on a stream that was never "
+                             "key-partitioned. Only a restore that names a parent is narrowed; a "
+                             "subtask restoring its own snapshot keeps every entry.");
     }
     const auto dt =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)

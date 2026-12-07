@@ -139,7 +139,22 @@ void LocalExecutor::start() {
             // to a recovery deadline is when the job can run again, not when
             // the backend's own read finished.
             const auto restore_started = std::chrono::steady_clock::now();
-            config_.state_backend->restore(*config_.restore_from, config_.restore_key_group_filter);
+            // A subtask restoring its own snapshot under the layout it was
+            // written with takes back every keyed entry it wrote. Its snapshot
+            // holds no other subtask's keyed rows (peers contribute operator
+            // rows only), so there is nothing for the filter to share out, and
+            // an entry is this subtask's whatever key group its stored key
+            // hashes to. That group is the hash of the state's own key bytes,
+            // which is not always the group the record was routed by: a window
+            // operator keys an entry by (window start, key), so the entry's
+            // group sits a window-dependent offset from its key's, and
+            // narrowing to the subtask's range dropped open windows on a plain
+            // restart. Only a rescale, which hands a subtask a parent's
+            // snapshot to keep its share of, narrows.
+            const KeyGroupRange keyed_state_filter = config_.restore_keeps_key_groups
+                                                         ? KeyGroupRange{}
+                                                         : config_.restore_key_group_filter;
+            config_.state_backend->restore(*config_.restore_from, keyed_state_filter);
             restored_legacy =
                 config_.state_backend->operator_id_scheme() == OperatorIdScheme::Legacy;
             // State an older build wrote under the operator ids it derived moves

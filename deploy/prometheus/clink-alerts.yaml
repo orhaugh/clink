@@ -171,11 +171,13 @@ groups:
             the negotiated compatible range cannot join. It will keep
             retrying and will never succeed.
 
-      # Non-zero outside a rescale window means a restore threw keyed state
-      # away: entries were written by a subtask that did not own their key
-      # group, so nothing will ever restore them and the job resumed with a
-      # hole in its state. During a rescale the same discard is correct, so
-      # this warns rather than pages and says which case to check.
+      # Only a restore that names a parent narrows keyed state: a rescale, or
+      # a restart from a pre-rescale checkpoint. At a scale-up the discard is
+      # correct (a subtask keeps its share of a parent's snapshot). At a
+      # scale-down, or for an operator a replan left at its own parallelism,
+      # it is state loss: the entries were filed under another key group than
+      # the one their records are routed by. So this warns rather than pages
+      # and says which case to check.
       - alert: ClinkRestoreDiscardedKeyedState
         expr: increase(clink_state_restore_keys_dropped_total[15m]) > 0
         labels:
@@ -185,9 +187,12 @@ groups:
           description: >-
             {{ $value }} keyed entries were discarded on restore at
             {{ $labels.instance }} because their key group fell outside the
-            restoring subtask's range. Expected during a rescale. Outside
-            one it is state loss, and the usual cause is an operator keeping
-            keyed state on a stream that was never key-partitioned.
+            restoring subtask's range. Expected at a scale-up. At a
+            scale-down, or for an operator a rescale left at its own
+            parallelism, it is state loss: the entries were filed under
+            another key group than the one their records are routed by (a
+            window operator's open windows, or keyed state on a stream that
+            was never key-partitioned). See the runbook.
 
   - name: clink.health
     rules:
