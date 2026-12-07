@@ -11592,7 +11592,27 @@ private:
             out.emit_data(std::move(batch));
     }
 
+    // The join condition's equality does not hold for a NULL key, so such a row
+    // joins nothing and is never buffered. On a side the join keeps it is
+    // unmatched for good, and is padded here rather than at its eviction. A
+    // row without a timestamp is left to the caller, which drops it.
+    bool settle_null_key_(const Row& row, bool is_left, Emitter<Row>& out) const {
+        const auto it = row.values.find(is_left ? left_key_column_ : right_key_column_);
+        if (it != row.values.end() && !it->second.is_null())
+            return false;
+        if (!ts_value(row, is_left ? left_ts_column_ : right_ts_column_))
+            return false;
+        if (is_left ? left_keeps_unmatched_() : right_keeps_unmatched_()) {
+            Batch<Row> pad;
+            pad.emplace(build_outer_(row, is_left));
+            out.emit_data(std::move(pad));
+        }
+        return true;
+    }
+
     void handle_left_(const Row& l, Emitter<Row>& out) {
+        if (settle_null_key_(l, true, out))
+            return;
         if (left_entries_.enabled()) {
             handle_entries_(l, true, out);
             return;
@@ -11636,6 +11656,8 @@ private:
     }
 
     void handle_right_(const Row& r, Emitter<Row>& out) {
+        if (settle_null_key_(r, false, out))
+            return;
         if (left_entries_.enabled()) {
             handle_entries_(r, false, out);
             return;
@@ -11738,6 +11760,8 @@ private:
     // buffer and arm its eviction timer. Both slots key by the join key, so both
     // sides for a key co-locate on the subtask the record routes to.
     void handle_left_async_(const Row& l, Emitter<Row>& out, AsyncExecutionController& aec) {
+        if (settle_null_key_(l, true, out))
+            return;
         auto ts_opt = ts_value(l, left_ts_column_);
         if (!ts_opt.has_value()) {
             return;
@@ -11776,6 +11800,8 @@ private:
 
     // Async right arrival: symmetric to handle_left_async_.
     void handle_right_async_(const Row& r, Emitter<Row>& out, AsyncExecutionController& aec) {
+        if (settle_null_key_(r, false, out))
+            return;
         auto ts_opt = ts_value(r, right_ts_column_);
         if (!ts_opt.has_value()) {
             return;

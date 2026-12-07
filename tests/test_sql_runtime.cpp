@@ -9746,6 +9746,150 @@ TEST(SqlRuntime, LeftOuterIntervalJoinNullPadsUnmatchedLeft) {
     std::filesystem::remove(out_path);
 }
 
+namespace {
+
+// Clicks and orders inside one another's band, one pair with user 1 and one
+// pair whose user is NULL on both sides. Returns the joined lines.
+std::vector<std::string> interval_join_with_null_keys(const std::string& join, const char* worker) {
+    const auto tag = std::string(worker) + "_" + std::to_string(::getpid());
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto a_path = dir / ("clink_sql_e2e_ijn_a_" + tag + ".ndjson");
+    const auto b_path = dir / ("clink_sql_e2e_ijn_b_" + tag + ".ndjson");
+    const auto out_path = dir / ("clink_sql_e2e_ijn_out_" + tag + ".ndjson");
+    for (const auto& p : {a_path, b_path, out_path})
+        std::filesystem::remove(p);
+    write_lines(a_path,
+                {R"({"user_id":1,"click_ts":100,"page":"home"})",
+                 R"({"user_id":null,"click_ts":120,"page":"anon"})"});
+    write_lines(b_path,
+                {R"({"user_id":1,"order_ts":150,"sku":"x"})",
+                 R"({"user_id":null,"order_ts":130,"sku":"y"})"});
+
+    Catalog cat;
+    auto ddl = parse(std::string{"CREATE TABLE clicks (user_id BIGINT, click_ts BIGINT, page TEXT) "
+                                 "WITH (connector='file', format='json', path='"} +
+                     a_path.string() +
+                     "', event_time_column='click_ts');"
+                     "CREATE TABLE orders (user_id BIGINT, order_ts BIGINT, sku TEXT) "
+                     "WITH (connector='file', format='json', path='" +
+                     b_path.string() +
+                     "', event_time_column='order_ts');"
+                     "CREATE TABLE joined (c_user_id BIGINT, c_click_ts BIGINT, c_page TEXT, "
+                     "                     o_user_id BIGINT, o_order_ts BIGINT, o_sku TEXT) "
+                     "WITH (connector='file', format='json', path='" +
+                     out_path.string() + "')");
+    for (const auto& st : ddl.statements)
+        cat.register_table(std::get<ast::CreateTableStmt>(st));
+    const std::string sql = "INSERT INTO joined SELECT * FROM clicks c " + join +
+                            " orders o ON c.user_id = o.user_id AND "
+                            "c.click_ts BETWEEN o.order_ts - 50 AND o.order_ts + 200";
+    auto spec = compile(cat, sql.c_str());
+    InProcessCluster cluster(worker, 12);
+    application::JobSubmitter submitter("127.0.0.1", cluster.coordinator_port);
+    application::SubmitOptions opts;
+    opts.wait_timeout = 15s;
+    auto result = submitter.submit(spec.to_json(), {}, opts);
+    EXPECT_TRUE(result.completed) << "reject: " << result.reject_message;
+    EXPECT_TRUE(result.ok) << "errors: " << (result.errors.empty() ? "(none)" : result.errors[0]);
+    auto lines = read_lines(out_path);
+    for (const auto& p : {a_path, b_path, out_path})
+        std::filesystem::remove(p);
+    return lines;
+}
+
+}  // namespace
+
+// `c.user_id = o.user_id` does not hold when either side is NULL, so two rows
+// with a NULL user never join, however close their times.
+TEST(SqlRuntime, IntervalJoinNeverMatchesANullKey) {
+    ensure_sql_installed_once();
+    const auto lines = interval_join_with_null_keys("JOIN", "worker-sql-e2e-ijn-inner");
+    ASSERT_EQ(lines.size(), 1u) << "only the user 1 pair joins";
+    EXPECT_EQ(clink::config::parse(lines[0]).at("c_page").as_string(), "home");
+}
+
+// On a kept side a row with a NULL key is unmatched for good, and is padded.
+TEST(SqlRuntime, FullOuterIntervalJoinPadsARowWithANullKey) {
+    ensure_sql_installed_once();
+    const auto lines = interval_join_with_null_keys("FULL OUTER JOIN", "worker-sql-e2e-ijn-full");
+    std::multiset<std::string> seen;
+    for (const auto& l : lines) {
+        const auto js = clink::config::parse(l);
+        const auto text = [&](const char* column) {
+            return js.at(column).is_null() ? std::string{"-"} : js.at(column).as_string();
+        };
+        seen.insert(text("c_page") + "/" + text("o_sku"));
+    }
+    EXPECT_EQ(seen, (std::multiset<std::string>{"home/x", "anon/-", "-/y"}));
+}
+
+// The same rule where the buffers ride a deferring backend, whose arrivals take
+// the operator's async handlers.
+TEST(SqlRuntime, IntervalJoinOnADeferringBackendNeverMatchesANullKey) {
+    ensure_sql_installed_once();
+    const auto* builder = cluster::DagBuilderRegistry::default_instance().find("interval_join_row");
+    ASSERT_NE(builder, nullptr);
+    auto row = [](std::optional<std::int64_t> user,
+                  const char* ts_column,
+                  std::int64_t ts,
+                  const char* label_column,
+                  const char* label) {
+        Row r;
+        r.values["user_id"] = user ? clink::config::JsonValue{static_cast<double>(*user)}
+                                   : clink::config::JsonValue{nullptr};
+        r.values[ts_column] = clink::config::JsonValue{static_cast<double>(ts)};
+        r.values[label_column] = clink::config::JsonValue{std::string{label}};
+        return Record<Row>{std::move(r)};
+    };
+    const std::vector<Record<Row>> left = {row(1, "click_ts", 100, "page", "home"),
+                                           row(std::nullopt, "click_ts", 120, "page", "anon")};
+    const std::vector<Record<Row>> right = {row(1, "order_ts", 150, "sku", "x"),
+                                            row(std::nullopt, "order_ts", 130, "sku", "y")};
+    auto run = [&](const char* join_type) {
+        Dag dag;
+        auto hl = dag.add_source<Row>(std::make_shared<TsWatermarkSource>(left, 1000000));
+        auto hr = dag.add_source<Row>(std::make_shared<TsWatermarkSource>(right, 1000000));
+        clink::plugin::BuildContext ctx;
+        ctx.params["left_key_column"] = "user_id";
+        ctx.params["right_key_column"] = "user_id";
+        ctx.params["left_ts_column"] = "click_ts";
+        ctx.params["right_ts_column"] = "order_ts";
+        ctx.params["left_alias"] = "c";
+        ctx.params["right_alias"] = "o";
+        ctx.params["lower_offset_ms"] = "-50";
+        ctx.params["upper_offset_ms"] = "200";
+        ctx.params["join_type"] = join_type;
+        ctx.params["left_columns"] = "user_id,click_ts,page";
+        ctx.params["right_columns"] = "user_id,order_ts,sku";
+        std::vector<std::any> upstream = {std::any{hl}, std::any{hr}};
+        auto built = (*builder)(dag, upstream, ctx);
+        auto h_op = std::any_cast<StageHandle<Row>>(built.main_handle);
+        auto sink = std::make_shared<CollectingSink<Row>>();
+        dag.add_sink<Row>(h_op, sink);
+        auto backend = std::make_shared<RemoteReadBackend>(std::make_shared<InMemoryRemotePool>(),
+                                                           /*io_threads=*/1,
+                                                           /*hot_max_bytes=*/0);
+        JobConfig cfg;
+        cfg.state_backend = backend;
+        LocalExecutor exec(std::move(dag), std::move(cfg));
+        exec.run();
+        EXPECT_GT(backend->remote_loads(), 0u) << "the join did not ride the deferring backend";
+        std::multiset<std::string> rows;
+        for (const auto& rec : sink->collected_records()) {
+            const auto text = [&](const char* column) {
+                const auto it = rec.value().values.find(column);
+                return it == rec.value().values.end() || it->second.is_null()
+                           ? std::string{"-"}
+                           : it->second.as_string();
+            };
+            rows.insert(text("c_page") + "/" + text("o_sku"));
+        }
+        return rows;
+    };
+    EXPECT_EQ(run("inner"), (std::multiset<std::string>{"home/x"}));
+    EXPECT_EQ(run("full_outer"), (std::multiset<std::string>{"home/x", "anon/-", "-/y"}));
+}
+
 // SQLOPT-1: FULL OUTER interval join emits the matched pair plus a null-padded
 // row for the unmatched left AND the unmatched right.
 TEST(SqlRuntime, FullOuterIntervalJoinNullPadsBothSides) {
