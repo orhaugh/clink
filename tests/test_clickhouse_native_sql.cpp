@@ -3350,16 +3350,33 @@ bool decimals_fit(const arrow::Array& array) {
     return true;
 }
 
-// The columnar decode stores a decimal at the declared scale without checking
-// its precision, so a value with too many digits, or one that rounding at the
-// scale carries past them, reaches the sink as it was written; the cell rule
-// nulls it. The intake takes the decode's text and decimal columns as they are
-// exactly when no value would be changed, and lands the same chunk as the cell
-// path and as the rows the batch materialises to, across random batches, nulls
-// and slices.
+// The same batch with column `name` declared as `type`, its buffers untouched.
+std::shared_ptr<arrow::RecordBatch> redeclared(const std::shared_ptr<arrow::RecordBatch>& batch,
+                                               const std::string& name,
+                                               const std::shared_ptr<arrow::DataType>& type) {
+    const int index = batch->schema()->GetFieldIndex(name);
+    auto data = batch->column(index)->data()->Copy();
+    data->type = type;
+    auto replaced = batch->SetColumn(index, arrow::field(name, type), arrow::MakeArray(data));
+    if (!replaced.ok()) {
+        throw std::runtime_error("could not redeclare " + name + ": " +
+                                 replaced.status().ToString());
+    }
+    return *replaced;
+}
+
+// A columnar producer can hand the intake a decimal column holding a value its
+// declared precision cannot: one with too many digits, or one that rounding at
+// the scale carries past them. The JSON decode did until it declined such a
+// batch, so the batches here are decoded at a precision that holds every value
+// and then declared DECIMAL(5, 2) over the same buffers. The cell rule nulls
+// such a value. The intake takes a batch's text and decimal columns as they
+// are exactly when no value would be changed, and lands the same chunk as the
+// cell path and as the rows the batch materialises to, across random batches,
+// nulls and slices.
 TEST(ClickHouseNativeSql, TheColumnarDecodesTextAndDecimalsAreReusedOnlyWhenEveryValuePasses) {
     const std::vector<clink::sql::RowColumn> schema = {
-        {"s", arrow::utf8()}, {"d", arrow::decimal128(5, 2)}, {"e", arrow::decimal128(12, 4)}};
+        {"s", arrow::utf8()}, {"d", arrow::decimal128(38, 2)}, {"e", arrow::decimal128(12, 4)}};
     const auto declared =
         native::parse_sql_column_types("s:VARCHAR;d:DECIMAL(5, 2);e:DECIMAL(12, 4)");
     const native::RowArrowBuilder builder(declared);
@@ -3394,7 +3411,7 @@ TEST(ClickHouseNativeSql, TheColumnarDecodesTextAndDecimalsAreReusedOnlyWhenEver
         const auto element = decode_columnar(schema, lines);
         const auto& decoded = element.as_data();
         ASSERT_TRUE(decoded.is_columnar()) << "round " << round << " fell back to rows";
-        const auto& full = decoded.arrow();
+        const auto full = redeclared(decoded.arrow(), "d", arrow::decimal128(5, 2));
         const auto compiled = native::compile_intake(*full->schema(), declared);
         ASSERT_TRUE(std::holds_alternative<native::IntakePlan>(compiled));
         const auto& plan = std::get<native::IntakePlan>(compiled);
