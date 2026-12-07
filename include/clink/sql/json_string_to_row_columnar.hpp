@@ -429,6 +429,13 @@ private:
                 if (!d) {
                     return false;
                 }
+                // More digits than the column declares: decimal128(p, s) cannot
+                // hold it. Decline the batch, as for a value that is no decimal,
+                // rather than build one its receiver's validation fails.
+                if (!d->unscaled.FitsInPrecision(
+                        static_cast<const arrow::Decimal128Type&>(eff).precision())) {
+                    return false;
+                }
                 return static_cast<arrow::Decimal128Builder*>(b)->Append(d->unscaled).ok();
             }
             case arrow::Type::BOOL:

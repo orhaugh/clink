@@ -1379,6 +1379,9 @@ public:
             ++batches_;
             if (element.as_data().is_columnar()) {
                 ++columnar_batches_;
+                if (!element.as_data().arrow()->ValidateFull().ok()) {
+                    ++invalid_batches_;
+                }
                 if (first_schema_.empty()) {
                     first_schema_ = element.as_data().arrow()->schema()->ToString();
                 }
@@ -1390,6 +1393,8 @@ public:
 
     [[nodiscard]] int batches() const { return batches_; }
     [[nodiscard]] int columnar_batches() const { return columnar_batches_; }
+    // Sidecars Arrow's full validation rejects, as a receiving subtask would.
+    [[nodiscard]] int invalid_batches() const { return invalid_batches_; }
     // The first sidecar's Arrow schema, "name: type" per field; empty when no
     // batch carried one.
     [[nodiscard]] const std::string& first_schema() const { return first_schema_; }
@@ -1397,6 +1402,7 @@ public:
 private:
     int batches_ = 0;
     int columnar_batches_ = 0;
+    int invalid_batches_ = 0;
     std::string first_schema_;
 };
 
@@ -1407,6 +1413,7 @@ struct JoinRun {
     int batches = 0;
     int columnar_batches = 0;
     std::string first_schema;
+    int invalid_batches = 0;
 };
 
 // `row_layout` empty = no stamp, as a worker builds the op when the coordinator
@@ -1520,7 +1527,8 @@ JoinRun run_json_columnar_decode_probed(const std::vector<std::string>& lines,
     return JoinRun{sink->collected_records(),
                    probe->batches(),
                    probe->columnar_batches(),
-                   probe->first_schema()};
+                   probe->first_schema(),
+                   probe->invalid_batches()};
 }
 
 // Records with an event time, so the watermark advances and windows fire. The
@@ -1883,6 +1891,28 @@ TEST(SqlRuntime, AnUnstampedJoinBuildsTheFirstLayoutAndAStampedOneTheSecond) {
     EXPECT_GT(stamped_doubles.batches, 0);
     EXPECT_EQ(stamped_doubles.columnar_batches, 0) << stamped_doubles.first_schema;
     EXPECT_EQ(serialized_rows(stamped_doubles.records), serialized_rows(double_rows.records));
+}
+
+// A DECIMAL with more digits than the column declares cannot be a cell of a
+// decimal128(p, s) column: Arrow's validation rejects the batch, which is what
+// a receiving subtask runs, so the task failed and failed again on replay. The
+// decode declines such a batch and its records travel as rows.
+TEST(SqlRuntime, TheColumnarJsonDecodeDeclinesADecimalWiderThanItsColumn) {
+    ensure_sql_installed_once();
+    const std::string schema = "k:i64;amount:dec_10_2";
+    for (const char* layout : {"", "2"}) {
+        SCOPED_TRACE(std::string{"row_layout="} + layout);
+        const auto fits = run_json_columnar_decode_probed(
+            {R"({"k":1,"amount":12.34})", R"({"k":2,"amount":99999999.99})"}, schema, layout);
+        EXPECT_GT(fits.columnar_batches, 0) << "values that fit ride columnar";
+        EXPECT_EQ(fits.invalid_batches, 0);
+
+        const auto wide = run_json_columnar_decode_probed(
+            {R"({"k":1,"amount":12.34})", R"({"k":2,"amount":123456789012.34})"}, schema, layout);
+        EXPECT_EQ(wide.invalid_batches, 0) << "a sidecar Arrow rejects left the decode";
+        EXPECT_EQ(wide.columnar_batches, 0) << "the batch with the wide value did not fall back";
+        ASSERT_EQ(wide.records.size(), 2u);
+    }
 }
 
 // The columnar Kafka JSON decode: unstamped, a ts_ms column is utf8 and text

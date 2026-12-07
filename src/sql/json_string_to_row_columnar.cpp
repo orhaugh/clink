@@ -636,6 +636,14 @@ bool append_ondemand(arrow::Type::type type_id,
             if (!q) {
                 return false;
             }
+            // More digits than the column declares: decimal128(p, s) cannot
+            // hold it, and a batch built with it fails the validation its
+            // receiver runs. Decline, so the records travel as rows.
+            const auto precision =
+                static_cast<const arrow::Decimal128Type&>(*b->type()).precision();
+            if (!q->unscaled.FitsInPrecision(precision)) {
+                return false;
+            }
             return static_cast<arrow::Decimal128Builder*>(b)->Append(q->unscaled).ok();
         }
         default:
