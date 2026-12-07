@@ -810,9 +810,9 @@ void retract_agg(AggState& st, const AggSpec& spec, const Row& row) {
         return;
     }
     if (is_percentile_fn(spec.fn)) {
-        if (v.is_number()) {
+        if (const auto ranked = agg_numeric_double(v)) {
             auto& pv = st.extras().percentile_values;
-            auto found = std::find(pv.begin(), pv.end(), v.as_number());
+            auto found = std::find(pv.begin(), pv.end(), *ranked);
             if (found != pv.end())
                 pv.erase(found);
         }
@@ -920,8 +920,9 @@ void update_agg(AggState& st, const AggSpec& spec, const Row& row) {
         return;
     }
     if (is_percentile_fn(spec.fn)) {
-        if (v.is_number())
-            st.extras().percentile_values.push_back(v.as_number());
+        // Ranked by value: a number, or a DECIMAL (a tagged string) as its double.
+        if (const auto ranked = agg_numeric_double(v))
+            st.extras().percentile_values.push_back(*ranked);
         return;
     }
     if (spec.fn == "array_agg") {
@@ -2498,19 +2499,27 @@ private:
         const auto field = row.values.find(spec.input_column);
         if (field == row.values.end() || field->second.is_null())
             return;
-        if (is_percentile_fn(spec.fn) && !field->second.is_number())
-            return;
+        // PERCENTILE ranks a DECIMAL by its value as a double, as the in-memory
+        // fold does; a number is kept as it arrived.
+        config::JsonValue ranked;
+        if (is_percentile_fn(spec.fn) && !field->second.is_number()) {
+            const auto number = agg_numeric_double(field->second);
+            if (!number)
+                return;
+            ranked = config::JsonValue{*number};
+        }
+        const auto& input = ranked.is_null() ? field->second : ranked;
         if (spec.fn == "array_agg") {
-            values_.append(key, WindowValueCell{window_end, aggregate, {}, field->second, 1});
+            values_.append(key, WindowValueCell{window_end, aggregate, {}, input, 1});
             return;
         }
         WindowValueCell incoming;
         incoming.window_end = window_end;
         incoming.aggregate = aggregate;
         if (spec.fn == "count" || spec.fn == "string_agg")
-            incoming.key = agg_value_key(field->second, spec);
+            incoming.key = agg_value_key(input, spec);
         else
-            incoming.value = field->second;
+            incoming.value = input;
         std::uint64_t position = 0;
         bool found = false;
         bool insert_here = false;
@@ -3790,15 +3799,23 @@ private:
         const auto field = row.values.find(spec.input_column);
         if (field == row.values.end() || field->second.is_null())
             return;
-        if (is_percentile_fn(spec.fn) && !field->second.is_number())
-            return;
+        // PERCENTILE ranks a DECIMAL by its value as a double, as the in-memory
+        // fold does; a number is kept as it arrived.
+        config::JsonValue ranked;
+        if (is_percentile_fn(spec.fn) && !field->second.is_number()) {
+            const auto number = agg_numeric_double(field->second);
+            if (!number)
+                return;
+            ranked = config::JsonValue{*number};
+        }
+        const auto& input = ranked.is_null() ? field->second : ranked;
         WindowValueCell cell;
         cell.window_end = start;
         cell.aggregate = aggregate;
         if (spec.fn == "count" || spec.fn == "string_agg")
-            cell.key = agg_value_key(field->second, spec);
+            cell.key = agg_value_key(input, spec);
         else
-            cell.value = field->second;
+            cell.value = input;
         add_value_cell_(key, std::move(cell));
     }
     config::JsonValue finalize_values_(const std::string& key,
@@ -6534,18 +6551,26 @@ private:
         const auto field = row.values.find(spec.input_column);
         if (field == row.values.end() || field->second.is_null())
             return;
-        if (is_percentile_fn(spec.fn) && !field->second.is_number())
-            return;
+        // PERCENTILE ranks a DECIMAL by its value as a double, as the in-memory
+        // fold does; a number is kept as it arrived.
+        config::JsonValue ranked;
+        if (is_percentile_fn(spec.fn) && !field->second.is_number()) {
+            const auto number = agg_numeric_double(field->second);
+            if (!number)
+                return;
+            ranked = config::JsonValue{*number};
+        }
+        const auto& input = ranked.is_null() ? field->second : ranked;
         if (spec.fn == "array_agg") {
-            update_array_values_(key, aggregate, field->second, retract);
+            update_array_values_(key, aggregate, input, retract);
             return;
         }
         ValueCount incoming;
         incoming.aggregate = aggregate;
         if (spec.fn == "count" || spec.fn == "string_agg")
-            incoming.key = agg_value_key(field->second, spec);
+            incoming.key = agg_value_key(input, spec);
         else
-            incoming.value = field->second;
+            incoming.value = input;
         std::uint64_t position = 0;
         bool found = false;
         values_.scan(key, [&](auto, const ValueCount& existing) {

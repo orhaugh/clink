@@ -4306,6 +4306,55 @@ TEST(SqlRuntime, PercentileMedianRunsEndToEnd) {
     std::filesystem::remove(out_path);
 }
 
+// A DECIMAL column is ranked by its value. Each percentile was NULL before: the
+// fold took numbers only, and a DECIMAL cell is a tagged string.
+TEST(SqlRuntime, PercentileRanksADecimalColumnByValue) {
+    ensure_sql_installed_once();
+    const auto in_path = std::filesystem::temp_directory_path() / "clink_sql_pctd_in.ndjson";
+    const auto out_path = std::filesystem::temp_directory_path() / "clink_sql_pctd_out.ndjson";
+    std::filesystem::remove(in_path);
+    std::filesystem::remove(out_path);
+    write_lines(in_path,
+                {R"({"g":1,"amount":10.50})",
+                 R"({"g":1,"amount":20.50})",
+                 R"({"g":1,"amount":30.50})",
+                 R"({"g":1,"amount":40.50})"});
+
+    Catalog cat;
+    auto ddl = parse(std::string{"CREATE TABLE orders (g BIGINT, amount DECIMAL(10,2)) "
+                                 "WITH (connector='file', format='json', path='"} +
+                     in_path.string() +
+                     "');"
+                     "CREATE TABLE pcts (g BIGINT, p25 DOUBLE, p50 DOUBLE, p100 DOUBLE) "
+                     "WITH (connector='file', format='json', path='" +
+                     out_path.string() + "', mode='upsert', primary_key='g')");
+    cat.register_table(std::get<ast::CreateTableStmt>(ddl.statements[0]));
+    cat.register_table(std::get<ast::CreateTableStmt>(ddl.statements[1]));
+    auto spec = compile(cat,
+                        "INSERT INTO pcts SELECT g, PERCENTILE(amount, 0.25) AS p25, "
+                        "PERCENTILE(amount, 0.5) AS p50, PERCENTILE(amount, 1.0) AS p100 "
+                        "FROM orders GROUP BY g");
+
+    InProcessCluster cluster("worker-sql-pctd", 8);
+    application::JobSubmitter submitter("127.0.0.1", cluster.coordinator_port);
+    application::SubmitOptions opts;
+    opts.wait_timeout = 15s;
+    auto result = submitter.submit(spec.to_json(), {}, opts);
+    ASSERT_TRUE(result.completed) << "reject: " << result.reject_message;
+
+    // Final upsert snapshot for g=1 over [10.50,20.50,30.50,40.50]:
+    //   p25 = 18, p50 = 25.5, p100 = 40.5.
+    auto lines = read_lines(out_path);
+    ASSERT_FALSE(lines.empty());
+    auto js = clink::config::parse(lines.back());
+    ASSERT_TRUE(js.at("p50").is_number()) << lines.back();
+    EXPECT_DOUBLE_EQ(js.at("p25").as_number(), 18.0);
+    EXPECT_DOUBLE_EQ(js.at("p50").as_number(), 25.5);
+    EXPECT_DOUBLE_EQ(js.at("p100").as_number(), 40.5);
+    std::filesystem::remove(in_path);
+    std::filesystem::remove(out_path);
+}
+
 // --- Wave 5: complex types (ARRAY) --------------------------------
 
 TEST(SqlRuntime, ArrayLiteralAndSubscriptRunEndToEnd) {

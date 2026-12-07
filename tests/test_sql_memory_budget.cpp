@@ -2134,6 +2134,55 @@ void seed_old_aggregate_entry_layout(InMemoryStateBackend& backend, RuntimeConte
     backend.erase(ctx.operator_id(), backend_key);
 }
 
+// PERCENTILE ranks a DECIMAL by its value, with its values in the bucket and
+// with them spilled, in each operator that keeps them: the result over DECIMAL
+// cells is the result over the same numbers.
+TEST(SqlMemoryBudget, PercentileRanksADecimalByValueInMemoryAndSpilled) {
+    auto run = [](const std::string& type, bool spilled, bool decimal) {
+        SpillDirectory dir;
+        SpillEnvironment env(spilled ? dir.path.string() : "");
+        InMemoryStateBackend backend;
+        RuntimeContext ctx(
+            operator_id_from_uid("memory-test-aggregate"), "percentile", &backend, nullptr);
+        auto budget = std::make_shared<MemoryBudget>(1 << 20);
+        if (spilled)
+            ctx.set_memory_budget(budget);
+        auto op = make_operator(type, "percentile");
+        op->attach_runtime(&ctx);
+        op->open();
+        std::string last;
+        Emitter<Row> out([&](StreamElement<Row> element) {
+            if (element.is_data())
+                for (const auto& record : element.as_data())
+                    last = record.value().values.at("s").serialize(0);
+            return true;
+        });
+        for (int i = 0; i < 64; ++i) {
+            const std::string text = std::to_string((i * 37) % 11) + ".25";
+            feed(*op,
+                 out,
+                 1,
+                 decimal ? config::make_dec_value(*config::dec_parse(text))
+                         : config::JsonValue{std::stod(text)},
+                 i);
+        }
+        // The values are in scratch files exactly when the run is a spilled one.
+        EXPECT_EQ(!std::filesystem::is_empty(dir.path), spilled);
+        op->process(StreamElement<Row>::watermark(Watermark::max()), out);
+        op.reset();
+        return last;
+    };
+    for (const auto* type : {"aggregate_row", "tumbling_window_row", "session_window_row"}) {
+        SCOPED_TRACE(type);
+        const auto numbers = run(type, false, false);
+        ASSERT_FALSE(numbers.empty());
+        ASSERT_NE(numbers, "null");
+        EXPECT_EQ(run(type, false, true), numbers) << "DECIMAL cells, in memory";
+        EXPECT_EQ(run(type, true, false), numbers) << "numbers, spilled";
+        EXPECT_EQ(run(type, true, true), numbers) << "DECIMAL cells, spilled";
+    }
+}
+
 class SqlAggregateValueBudget : public ::testing::TestWithParam<const char*> {};
 TEST_P(SqlAggregateValueBudget, ScalarResultSupportsAnOversizedValueCollection) {
     const std::string parameter = GetParam();

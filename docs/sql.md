@@ -484,7 +484,7 @@ refused; compute the product in a derived table first), and a window function
 | `STDDEV[_POP\|_SAMP]`, `VARIANCE`, `VAR_POP`, `VAR_SAMP` | `DOUBLE` |
 | `STRING_AGG(x[, sep])` / `LISTAGG` | string concatenation (default separator `,`) |
 | `ARRAY_AGG(x)` / `COLLECT` | collect values into an array |
-| `PERCENTILE(x, f)`, `APPROX_PERCENTILE(x, f)` | fraction `f` in `[0,1]` |
+| `PERCENTILE(x, f)`, `APPROX_PERCENTILE(x, f)` | fraction `f` in `[0,1]`; a `DOUBLE`, interpolated between the two nearest ranks. A `DECIMAL` column is ranked by its value as a `DOUBLE` |
 
 `HAVING` filters grouped results and requires a `GROUP BY`. It takes the same
 expressions as the `SELECT` list, may name an aggregate the `SELECT` does not
