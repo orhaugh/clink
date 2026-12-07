@@ -1,5 +1,52 @@
 # Changelog
 
+## v0.16.3 (December 2026)
+
+A subtask restoring its own snapshot keeps every keyed entry it wrote. A keyed
+operator alone in its chain at parallelism 2 or more could lose state on every
+restore: a restart, a failover, a savepoint restore, an HA recovery. The Worker
+narrowed each such subtask's restore to its key-group range whether or not the
+deploy was a rescale, and the window operators file an entry under the window's
+start and the key together, so its stored group sits apart from the group its
+record was routed by. Entries outside the range were dropped, with a Worker's
+"restore discarded N keyed entries" warning as the only trace. The tumbling,
+sliding and evicting window operators, the process-window adapters and the
+async window operator were affected; the session operators were not. A restore
+now narrows only when the deploy names a rescale parent. A rescale still
+narrows such state by its stored group, which
+`docs/internals/fault-tolerance-and-rescale.md` lists as a known issue.
+
+SQL results that were wrong and are now right:
+
+- An interval join keeps a left row until no on-time right row can still match
+  it, and never matches a NULL key; an outer side pads such a row.
+- A scalar subquery comparison and `PERCENTILE` read a `DECIMAL` by value.
+- `late_records_to_dlq` reports a late record on the columnar window folds, and
+  the columnar session fold reads its event time exactly.
+- The columnar JSON decode declines a `DECIMAL` wider than its column, so the
+  row path decides the value, where it used to fail the task at the receiver.
+
+Two statements that were accepted are now refused when they are bound:
+
+- An aggregate in an `OVER` window other than `SUM`, `COUNT`, `AVG`, `MIN`,
+  `MAX` and `ARRAY_AGG`. The operator computes only those; the refusal names
+  the grouped and windowed forms to use instead.
+- `NOT IN` and `NOT EXISTS` into an append-only sink. Their result retracts
+  rows as the subquery's side grows, so it is a changelog; write it to a sink
+  that declares `changelog='true'` or an upsert sink.
+
+Stopping a job no longer waits out a heartbeat interval, a watchdog interval
+or a helper thread's pause: a three-row `clink run` went from 702 ms to
+143 ms on the machine it was measured on.
+
+Also: the ClickHouse reconciliation refuses a bad CA file as it opens and says
+why a TLS read failed, and the pinned Arrow configures under CMake 4.5.
+
+Upgrading: nothing to rebuild. Upgrading the nodes is enough for the restore
+fix to reach job modules already built. The plugin ABI fingerprint, the cluster
+protocol and the state format are unchanged. A deployed statement of either
+refused shape is refused at its next submission.
+
 ## v0.16.2 (November 2026)
 
 A Relate sink no longer fails its job when another sink on the same store
