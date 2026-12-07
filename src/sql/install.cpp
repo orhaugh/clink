@@ -4177,9 +4177,10 @@ private:
             working_.load(group_keys[g]);
             auto& by_session = state_[group_keys[g]];
             for (const std::int64_t idx : groups[g]) {
-                const auto ts = static_cast<std::int64_t>(
-                    row_columnar_detail::read_cell(time_type, *rb.column(time_idx), idx)
-                        .as_number());
+                // Exact, as the row fold reads it: through a double, a time
+                // above 2^53 is rounded and a session's bounds with it.
+                const auto ts = event_time_of(
+                    row_columnar_detail::read_cell(time_type, *rb.column(time_idx), idx));
                 one_idx[0] = idx;
                 fold_session_columnar_(by_session, rb, ts, key_cols, agg_cols, one_idx);
             }

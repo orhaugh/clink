@@ -2769,6 +2769,58 @@ TEST(SqlRuntime, SessionWindowLateRecordToDeadLetterQueueOnTheColumnarFold) {
     EXPECT_NE(run.late[0].payload.find("\"amt\":100"), std::string::npos) << run.late[0].payload;
 }
 
+// The column-at-a-time session fold reads its event time exactly, as every
+// other read does. Read through a double, a time above 2^53 (epoch nanoseconds)
+// is rounded: 2^53 + 1 becomes 2^53, six from 2^53 + 6 where it was five, and
+// two records one gap apart open two sessions.
+TEST(SqlRuntime, SessionWindowOnTheColumnarFoldReadsItsEventTimeExactly) {
+    ensure_sql_installed_once();
+    const auto* decode =
+        cluster::DagBuilderRegistry::default_instance().find("json_string_to_row_columnar");
+    const auto* window = cluster::DagBuilderRegistry::default_instance().find("session_window_row");
+    ASSERT_NE(decode, nullptr);
+    ASSERT_NE(window, nullptr);
+    const std::int64_t first = (std::int64_t{1} << 53) + 1;
+    const auto record = [](std::int64_t ts, int amt) {
+        return R"({"k":1,"ts":)" + std::to_string(ts) + R"(,"amt":)" + std::to_string(amt) + "}";
+    };
+    Dag dag;
+    auto h = dag.add_source<std::string>(std::make_shared<TwoBatchJsonSource>(
+        std::vector<std::string>{record(first, 5), record(first + 5, 7)},
+        first + 100,
+        std::vector<std::string>{record(first + 1000, 3)},
+        first + 2000));
+    clink::plugin::BuildContext decode_ctx;
+    decode_ctx.params["schema_columns"] = "k:i64;ts:i64;amt:i64";
+    auto decoded = (*decode)(dag, {std::any{h}}, decode_ctx);
+    auto probe = std::make_shared<ColumnarProbeOp>();
+    auto h_probe =
+        dag.add_operator<Row, Row>(std::any_cast<StageHandle<Row>>(decoded.main_handle), probe);
+    clink::plugin::BuildContext ctx;
+    ctx.params["time_column"] = "ts";
+    ctx.params["gap_ms"] = "5";
+    ctx.params["group_keys"] = "k";
+    ctx.params["group_key_outputs"] = "k";
+    ctx.params["aggregates"] = R"([{"name":"s","fn":"sum","input_column":"amt"}])";
+    auto windowed = (*window)(dag, {std::any{h_probe}}, ctx);
+    auto sink = std::make_shared<CollectingSink<Row>>();
+    dag.add_sink<Row>(std::any_cast<StageHandle<Row>>(windowed.main_handle), sink);
+    JobConfig cfg;
+    cfg.state_backend = std::make_shared<InMemoryStateBackend>();
+    LocalExecutor exec(std::move(dag), std::move(cfg));
+    exec.run();
+
+    ASSERT_GT(probe->columnar_batches(), 0) << "the window's input did not arrive columnar";
+    std::map<std::int64_t, std::int64_t> sum_by_start;
+    for (const auto& rec : sink->collected_records()) {
+        const auto& values = rec.value().values;
+        ASSERT_TRUE(values.at("window_start").is_integral_number());
+        sum_by_start[values.at("window_start").as_int()] += values.at("s").as_int();
+    }
+    const std::map<std::int64_t, std::int64_t> want{{first, 12}, {first + 1000, 3}};
+    EXPECT_EQ(sum_by_start, want);
+}
+
 // allowed_lateness_ms for session windows: the band holds session [1,3] open past
 // end+gap so a late record at ts=2 merges in (sum 112) before the single fire.
 TEST(SqlRuntime, SessionWindowAllowedLatenessHoldsAndIncludesLateRecord) {
