@@ -6302,8 +6302,13 @@ TEST(CheckpointCompletion, StopReturnsWithinTheFlushTimeoutWhenAWorkerReadsNothi
 // under way; both then reach the worker.
 TEST(CheckpointCompletion, FramesQueuedForAWorkerAtStopAreWrittenBeforeItReturns) {
     clink::fault::Registry::instance().reset();
+    // How long the writer is held after stop() begins. The flush deadline
+    // runs from the moment stop() begins, so it has to outlast the hold by a
+    // margin of its own: the hold scales with the sanitizer slack, and a
+    // deadline that did not would pass while the test still held the writer.
+    const auto held = clink::test_support::scale_slack(std::chrono::milliseconds{500});
     Coordinator::Config cfg;
-    cfg.outbound_flush_timeout = 5000ms;
+    cfg.outbound_flush_timeout = held + 5000ms;
     Coordinator c(cfg);
     const auto port = c.start();
     FakeWorker w(port, "w");
@@ -6330,8 +6335,7 @@ TEST(CheckpointCompletion, FramesQueuedForAWorkerAtStopAreWrittenBeforeItReturns
     });
     // stop() reaches its flush within a watchdog interval or so; the writer
     // is let go only once it has had ample time to.
-    EXPECT_FALSE(ckpt_await([&] { return stopped.load(std::memory_order_acquire); },
-                            clink::test_support::scale_slack(std::chrono::milliseconds{500})))
+    EXPECT_FALSE(ckpt_await([&] { return stopped.load(std::memory_order_acquire); }, held))
         << "stop() returned with a frame still held";
     clink::fault::Registry::instance().release(clink::fault::points::kCoordinatorOutboxBeforeWrite);
     EXPECT_TRUE(w.await_heartbeat_ack(1)) << "the frame in flight at stop() was not written";
