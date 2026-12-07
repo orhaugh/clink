@@ -4173,7 +4173,8 @@ TEST(SqlPhysical, InAndNotInEmitSemiJoinRow) {
         "CREATE TABLE vips (user_id BIGINT) "
         "WITH (connector='file', format='json', path='/tmp/vips.ndjson');"
         "CREATE TABLE out_t (user_id BIGINT, url TEXT) "
-        "WITH (connector='file', format='json', path='/tmp/out.ndjson')");
+        "WITH (connector='file', format='json', changelog='true', "
+        "path='/tmp/out.ndjson')");  // NOT IN retracts, so the sink takes a changelog
     cat.register_table(std::get<ast::CreateTableStmt>(s.statements[0]));
     cat.register_table(std::get<ast::CreateTableStmt>(s.statements[1]));
     cat.register_table(std::get<ast::CreateTableStmt>(s.statements[2]));
@@ -4246,7 +4247,7 @@ TEST(SqlPhysical, MultiColumnNotInEmitsCompositeAntiSemiJoinRow) {
         "CREATE TABLE s (x BIGINT, y BIGINT) "
         "WITH (connector='file', format='json', path='/tmp/s.ndjson');"
         "CREATE TABLE out_t (a BIGINT, b BIGINT) "
-        "WITH (connector='file', format='json', path='/tmp/out.ndjson')");
+        "WITH (connector='file', format='json', changelog='true', path='/tmp/out.ndjson')");
     cat.register_table(std::get<ast::CreateTableStmt>(s.statements[0]));
     cat.register_table(std::get<ast::CreateTableStmt>(s.statements[1]));
     cat.register_table(std::get<ast::CreateTableStmt>(s.statements[2]));

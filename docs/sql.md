@@ -584,7 +584,11 @@ failure that fails the job rather than becoming a no-match (see the
 [Neo4j connector](connectors/neo4j.md#lookup)).
 
 **Semi / anti joins** are expressed with `IN` / `NOT IN` / `EXISTS` / `NOT EXISTS`
-(see [filtering](#selecting-filtering-projecting)).
+(see [filtering](#selecting-filtering-projecting)). `IN` and `EXISTS` only ever
+add rows. `NOT IN` and `NOT EXISTS` produce a changelog: a row is emitted while
+its key is absent from the subquery and retracted when the key arrives, so the
+sink must take one (`mode='upsert'`, `connector='changelog'` or
+`changelog='true'`); an append-only sink is refused when the query is bound.
 
 ## Running totals and top-N
 

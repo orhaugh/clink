@@ -1898,10 +1898,11 @@ TEST(ClickHouseNativeSql, EveryPlannerKeyIsOwnedOrToleratedAndTheFactoryAcceptsT
              EXPECT_TRUE(has(op, "sql_column_types"));
              EXPECT_TRUE(has(op, "schema_columns"));
          }},
+        // A scalar subquery's filter runs on one subtask and appends only.
         {"forced singleton",
          src + "CREATE TABLE ch (id BIGINT, v BIGINT) WITH (" + native_with +
              ", table='events');"
-             "INSERT INTO ch SELECT id, v FROM src WHERE id NOT IN (SELECT id FROM other);",
+             "INSERT INTO ch SELECT id, v FROM src WHERE id > (SELECT max(id) FROM other);",
          [&](const clink::cluster::OperatorSpec& op) {
              EXPECT_TRUE(has(op, std::string{clink::cluster::kForcedSingletonParam}));
              EXPECT_EQ(op.parallelism, 1U);

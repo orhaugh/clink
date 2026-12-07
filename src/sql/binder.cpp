@@ -2579,10 +2579,16 @@ static bool contains_upsert_cdc_table_scan(const LogicalPlan& node) {
 // join-result deletes. A windowed aggregate fires each window once
 // (append-only) and absorbs any upstream changelog, so the walk stops
 // there.
+// An anti join (NOT IN, NOT EXISTS) emits a left row while its key is absent
+// from the right and retracts it when the key arrives. A semi join only emits.
+static bool is_anti_join(const LogicalPlan& node) {
+    return node.kind() == "SemiJoin" && static_cast<const LogicalSemiJoin&>(node).anti();
+}
+
 static bool contains_updating_stream(const LogicalPlan& node) {
     const auto k = node.kind();
     if (k == "Aggregate" || k == "TopNPerKey" || k == "LastNAgg" || k == "SetOp" ||
-        is_upsert_cdc_scan(node) || is_full_changelog_cdc_scan(node)) {
+        is_anti_join(node) || is_upsert_cdc_scan(node) || is_full_changelog_cdc_scan(node)) {
         return true;
     }
     if (k == "WindowAggregate") {
@@ -2761,8 +2767,8 @@ void check_upsert_cdc_consumers(const LogicalPlan& select_plan, const TableDef& 
 // default case recurses.
 bool is_changelog_plan(const LogicalPlan& node) {
     const auto k = node.kind();
-    if (k == "TopNPerKey" || k == "LastNAgg" || k == "SetOp" || is_upsert_cdc_scan(node) ||
-        is_full_changelog_cdc_scan(node)) {
+    if (k == "TopNPerKey" || k == "LastNAgg" || k == "SetOp" || is_anti_join(node) ||
+        is_upsert_cdc_scan(node) || is_full_changelog_cdc_scan(node)) {
         return true;
     }
     if (k == "EquiJoin") {

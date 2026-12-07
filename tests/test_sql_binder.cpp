@@ -1700,6 +1700,51 @@ TEST(SqlBinder, AppendSinkRejectsSetOpChangelog) {
                  TranslationError);
 }
 
+// An anti join emits a left row while its key is absent from the right and
+// retracts it when the key arrives, so NOT IN and NOT EXISTS produce a
+// changelog and an append-only sink refuses them. A semi join only ever emits.
+TEST(SqlBinder, AppendSinkRejectsAnAntiJoinAndAcceptsASemiJoin) {
+    Catalog cat;
+    auto s = parse(
+        "CREATE TABLE a (id BIGINT) "
+        "WITH (connector='file', format='json', path='/tmp/a.ndjson');"
+        "CREATE TABLE b (id BIGINT) "
+        "WITH (connector='file', format='json', path='/tmp/b.ndjson');"
+        "CREATE TABLE sink_append (id BIGINT) "
+        "WITH (connector='file', format='json', path='/tmp/out.ndjson');"
+        "CREATE TABLE sink_changelog (id BIGINT) "
+        "WITH (connector='file', format='json', changelog='true', path='/tmp/out2.ndjson')");
+    for (const auto& st : s.statements) {
+        cat.register_table(std::get<ast::CreateTableStmt>(st));
+    }
+    const std::string not_in = "SELECT id FROM a WHERE id NOT IN (SELECT id FROM b)";
+    const std::string not_exists =
+        "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id)";
+    for (const auto& select : {not_in, not_exists}) {
+        SCOPED_TRACE(select);
+        Binder b(cat);
+        try {
+            b.bind_insert(as_insert(parse("INSERT INTO sink_append " + select)));
+            ADD_FAILURE() << "bound into an append-only sink";
+        } catch (const TranslationError& e) {
+            EXPECT_NE(std::string{e.what()}.find("append-only"), std::string::npos) << e.what();
+        }
+        Binder b2(cat);
+        EXPECT_NO_THROW(b2.bind_insert(as_insert(parse("INSERT INTO sink_changelog " + select))));
+        Binder b3(cat);
+        EXPECT_TRUE(is_changelog_plan(*b3.bind_select(as_select(parse(select)))));
+    }
+    const std::string in = "SELECT id FROM a WHERE id IN (SELECT id FROM b)";
+    const std::string exists = "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id)";
+    for (const auto& select : {in, exists}) {
+        SCOPED_TRACE(select);
+        Binder b(cat);
+        EXPECT_NO_THROW(b.bind_insert(as_insert(parse("INSERT INTO sink_append " + select))));
+        Binder b3(cat);
+        EXPECT_FALSE(is_changelog_plan(*b3.bind_select(as_select(parse(select)))));
+    }
+}
+
 TEST(SqlBinder, ChangelogPlanClassifiesJoinOverUnboundedAggregate) {
     // An INNER equi join consuming an unbounded GROUP BY turns the
     // aggregate's updates into join-result deletes; the classification
