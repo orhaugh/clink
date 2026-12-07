@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <utility>
 #if defined(CLINK_HAS_STACKTRACE)
@@ -18,6 +21,27 @@
 #include "clink/state/state_migration_on_restore.hpp"
 
 namespace clink {
+
+namespace {
+
+// The stop token of the helper thread this is read on. The two helper loops
+// are member functions declared in a header the plugin ABI fingerprint
+// hashes, so each thread leaves its token here as it starts instead of taking
+// it as an argument.
+thread_local std::stop_token t_helper_stop;
+
+// The pause between a helper loop's passes: `interval`, or less when the
+// thread is asked to stop first, and false once it has been asked.
+// await_termination() asks, so the end of a job does not wait out a pause.
+[[nodiscard]] bool helper_pause(std::chrono::milliseconds interval) {
+    std::mutex mu;
+    std::condition_variable_any cv;
+    std::unique_lock lock(mu);
+    (void)cv.wait_for(lock, t_helper_stop, interval, [] { return false; });
+    return !t_helper_stop.stop_requested();
+}
+
+}  // namespace
 
 LocalExecutor::LocalExecutor(Dag dag, JobConfig config)
     : dag_(std::move(dag)), config_(std::move(config)) {
@@ -354,7 +378,10 @@ void LocalExecutor::start() {
     // there's no MetricsRegistry on this JobConfig (some legacy in-
     // process tests), skip - the loop would just be a no-op anyway.
     if (config_.metrics != nullptr) {
-        metrics_thread_ = std::jthread([this](std::stop_token /*tok*/) { metrics_poll_loop_(); });
+        metrics_thread_ = std::jthread([this](std::stop_token tok) {
+            t_helper_stop = std::move(tok);
+            metrics_poll_loop_();
+        });
     }
     // Watch the external cancel token (if set) so that the operator
     // runners don't have to poll it directly. When the token flips,
@@ -363,8 +390,10 @@ void LocalExecutor::start() {
     // would need a short pop_for timeout (the old 1s fallback) just
     // to notice the token, which produced an idle wakeup storm.
     if (config_.external_cancel_token) {
-        external_cancel_watch_thread_ =
-            std::jthread([this](std::stop_token /*tok*/) { external_cancel_watch_loop_(); });
+        external_cancel_watch_thread_ = std::jthread([this](std::stop_token tok) {
+            t_helper_stop = std::move(tok);
+            external_cancel_watch_loop_();
+        });
     }
 }
 
@@ -376,11 +405,13 @@ void LocalExecutor::await_termination() {
     }
     threads_.clear();
     contexts_.clear();
-    // Operator threads done → flip running_ so the metrics-poll loop
-    // and the external-cancel watcher wake and exit, then join them.
-    // Without this they'd block the executor's destructor on their
-    // sleep intervals.
+    // Operator threads done → flip running_ and ask the metrics-poll loop
+    // and the external-cancel watcher to stop, which ends the pause either
+    // is in, then join them. Without the request each join would wait out
+    // what is left of a pause.
     running_.store(false, std::memory_order_release);
+    metrics_thread_.request_stop();
+    external_cancel_watch_thread_.request_stop();
     if (metrics_thread_.joinable()) {
         metrics_thread_.join();
     }
@@ -530,7 +561,9 @@ void LocalExecutor::metrics_poll_loop_() {
         // without flooding the registry. Real dashboards scrape every
         // 5-15s; this just makes sure the values are fresh between
         // scrapes.
-        std::this_thread::sleep_for(100ms);
+        if (!helper_pause(100ms)) {
+            return;
+        }
     }
 }
 
@@ -545,7 +578,9 @@ void LocalExecutor::external_cancel_watch_loop_() {
         // 100ms is enough to surface a token flip as cancellation
         // well within a human-perceivable response time; runners get
         // the channel-close wake immediately once cancel() fires.
-        std::this_thread::sleep_for(100ms);
+        if (!helper_pause(100ms)) {
+            return;
+        }
     }
 }
 

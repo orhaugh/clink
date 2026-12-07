@@ -325,6 +325,11 @@ private:
     ConnectFactory connect_factory_;
     std::thread reader_;
     std::thread heartbeat_;
+    // The heartbeat thread waits out the interval between beats here, with
+    // stop_ as the predicate, so stop() ends the wait instead of sitting
+    // through what is left of it.
+    std::mutex heartbeat_mu_;
+    std::condition_variable heartbeat_cv_;
     // Commit dispatch runs on its OWN thread, fed FIFO by the reader. A
     // sink's commit work blocks on the external system - a Kafka
     // commit_transaction against an unreachable broker holds for the full

@@ -1659,7 +1659,10 @@ TEST(CoordinatorAutoscaler, TicksAndFiresRescaleRequest) {
     src.min_parallelism = 1;
     src.max_parallelism = 4;
     src.out_channel = std::string{kChannelInt64};
-    src.params = {{"count", "1"}};
+    // Paced, so the job outlives several sample periods: the autoscaler
+    // samples an operator only while its job is running, and a one-record job
+    // is over before the first period ends.
+    src.params = {{"count", "6"}, {"delay_ms", "50"}};
     g.ops.push_back(src);
     OperatorSpec snk;
     snk.type = "file_int64_sink";

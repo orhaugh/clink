@@ -7294,7 +7294,18 @@ void Coordinator::send_peer_updates_locked_(JobState& job) {
 
 void Coordinator::watchdog_loop_() {
     while (!stop_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(cfg_.watchdog_interval);
+        {
+            // The interval between sweeps is a wait stop() ends, not a sleep
+            // it has to sit through. The condition variable is the trigger
+            // loop's: stop() wakes it after setting stop_, every notification
+            // of it is a notify_all, and a wake meant for the trigger loop
+            // leaves this predicate false, so the sweep still runs once an
+            // interval.
+            std::unique_lock wake_lock(trigger_wake_mu_);
+            trigger_wake_cv_.wait_for(wake_lock, cfg_.watchdog_interval, [this] {
+                return stop_.load(std::memory_order_acquire);
+            });
+        }
         if (stop_.load(std::memory_order_acquire)) {
             return;
         }

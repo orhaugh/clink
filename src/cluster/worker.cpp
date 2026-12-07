@@ -660,7 +660,15 @@ void Worker::publish_job_state_sizes_() {
 
 void Worker::heartbeat_loop_() {
     while (!stop_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(cfg_.heartbeat_interval);
+        {
+            // A wait stop() ends, not a sleep: a sleep held every stop for
+            // the rest of the interval, a quarter of a second on average at
+            // the default, which was most of what a short embedded job took.
+            std::unique_lock lock(heartbeat_mu_);
+            heartbeat_cv_.wait_for(lock, cfg_.heartbeat_interval, [this] {
+                return stop_.load(std::memory_order_acquire);
+            });
+        }
         if (stop_.load(std::memory_order_acquire)) {
             return;
         }
@@ -3750,6 +3758,11 @@ void Worker::stop() {
         std::lock_guard<std::mutex> wake(final_ckpt_mu_);
     }
     final_ckpt_cv_.notify_all();
+    // And the heartbeat thread out of the wait between beats, the same way.
+    {
+        std::lock_guard<std::mutex> wake(heartbeat_mu_);
+    }
+    heartbeat_cv_.notify_all();
     if (conn_) {
         conn_->shutdown_read();
     }
