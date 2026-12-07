@@ -8848,6 +8848,60 @@ TEST(SqlRuntime, ScalarSubqueryGreaterThanAvg) {
         std::filesystem::remove(p);
 }
 
+// A DECIMAL column against a DECIMAL scalar compares by value, as a WHERE
+// against a literal does. Compared as text, 9.50 sorts above 20.00 and 100.00
+// below it.
+TEST(SqlRuntime, ScalarSubqueryComparesDecimalsByValue) {
+    ensure_sql_installed_once();
+    const auto tag = std::to_string(::getpid());
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto orders = dir / ("clink_sql_e2e_scd_orders_" + tag + ".ndjson");
+    const auto refs = dir / ("clink_sql_e2e_scd_refs_" + tag + ".ndjson");
+    const auto out_path = dir / ("clink_sql_e2e_scd_out_" + tag + ".ndjson");
+    for (const auto& p : {orders, refs, out_path})
+        std::filesystem::remove(p);
+    write_lines(orders,
+                {R"({"id":1,"amount":9.50})",
+                 R"({"id":2,"amount":20.00})",
+                 R"({"id":3,"amount":100.00})",
+                 R"({"id":4,"amount":25.00})",
+                 R"({"id":5,"amount":3.00})"});
+    write_lines(refs, {R"({"amount":7.25})", R"({"amount":20.00})"});  // max = 20.00
+
+    Catalog cat;
+    auto ddl = parse(std::string{"CREATE TABLE orders (id BIGINT, amount DECIMAL(10,2)) "
+                                 "WITH (connector='file', format='json', path='"} +
+                     orders.string() +
+                     "');"
+                     "CREATE TABLE refs (amount DECIMAL(10,2)) "
+                     "WITH (connector='file', format='json', path='" +
+                     refs.string() +
+                     "');"
+                     "CREATE TABLE out_t (id BIGINT, amount DECIMAL(10,2)) "
+                     "WITH (connector='file', format='json', path='" +
+                     out_path.string() + "')");
+    for (const auto& st : ddl.statements)
+        cat.register_table(std::get<ast::CreateTableStmt>(st));
+    auto spec = compile(cat,
+                        "INSERT INTO out_t SELECT * FROM orders "
+                        "WHERE amount > (SELECT max(amount) FROM refs)");
+    InProcessCluster cluster("worker-sql-e2e-scd", 8);
+    application::JobSubmitter submitter("127.0.0.1", cluster.coordinator_port);
+    application::SubmitOptions opts;
+    opts.wait_timeout = 15s;
+    auto result = submitter.submit(spec.to_json(), {}, opts);
+    ASSERT_TRUE(result.completed) << "reject: " << result.reject_message;
+    EXPECT_TRUE(result.ok) << "errors: " << (result.errors.empty() ? "(none)" : result.errors[0]);
+    std::set<std::int64_t> survivors;
+    for (const auto& l : read_lines(out_path)) {
+        auto js = clink::config::parse(l);
+        survivors.insert(static_cast<std::int64_t>(js.at("id").as_number()));
+    }
+    EXPECT_EQ(survivors, (std::set<std::int64_t>{3, 4}));  // 100.00 and 25.00 exceed 20.00
+    for (const auto& p : {orders, refs, out_path})
+        std::filesystem::remove(p);
+}
+
 // #55: scalar subquery as a SELECT item -> its single value is appended
 // to every outer row (append-only against the final scalar).
 TEST(SqlRuntime, ScalarSubqueryInSelectAppendsToEveryRow) {

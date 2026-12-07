@@ -9458,16 +9458,13 @@ private:
     static bool compare_(const clink::config::JsonValue& a,
                          const clink::config::JsonValue& b,
                          const std::string& op) {
-        int cmp = 0;
-        if (a.is_number() && b.is_number()) {
-            double ad = a.as_number();
-            double bd = b.as_number();
-            cmp = (ad < bd) ? -1 : (ad > bd ? 1 : 0);
-        } else if (a.is_string() && b.is_string()) {
-            cmp = a.as_string().compare(b.as_string());
-        } else {
-            cmp = a.serialize(0).compare(b.serialize(0));
-        }
+        // The rule a WHERE against a literal uses: decimals by value, a
+        // number against numeric text by value, and operands with no order
+        // between them UNKNOWN, which keeps no row under any operator.
+        const auto ordered = clink::operators::detail::compare(a, b);
+        if (!ordered)
+            return false;
+        const int cmp = *ordered;
         if (op == "eq")
             return cmp == 0;
         if (op == "ne")

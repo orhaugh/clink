@@ -300,7 +300,7 @@ the usual comparisons and combinators:
 | `s LIKE 'pat'` | `%` and `_` wildcards (there is no `ILIKE`) |
 | `EXISTS (subquery)` / `NOT EXISTS` | correlated single-table subquery |
 | `col IN (subquery)` / `NOT IN` | single- or multi-column, NULL-aware |
-| `col op (SELECT agg(x) FROM ...)` | scalar subquery, must be an aggregate |
+| `col op (SELECT agg(x) FROM ...)` | scalar subquery, must be an aggregate; compared as against a literal, so `DECIMAL` by value, and a NULL or missing scalar keeps no row |
 
 ```sql
 SELECT user_id, url
