@@ -3878,6 +3878,18 @@ std::unique_ptr<LogicalPlan> Binder::bind_over_aggregate(
                            "TUMBLE/HOP/CUMULATE/SESSION window",
                        fc.loc.pos);
         }
+        // The operator folds these and no other aggregate (is_running_agg_ in
+        // install.cpp). Any other built-in bound and then emitted no column,
+        // on the running frame and on a bounded one.
+        const bool over_computes = fc.name == "sum" || fc.name == "count" || fc.name == "avg" ||
+                                   fc.name == "min" || fc.name == "max" || fc.name == "array_agg";
+        if (is_agg && !over_computes) {
+            bind_error(fc.name +
+                           " is not computed in an OVER window, which takes SUM, COUNT, AVG, "
+                           "MIN, MAX and ARRAY_AGG; use it in GROUP BY or a "
+                           "TUMBLE/HOP/CUMULATE/SESSION window",
+                       fc.loc.pos);
+        }
         OverOutput out;
         out.fn = fc.name;
         if (fc.name == "count" && fc.args.empty()) {

@@ -596,9 +596,10 @@ SELECT *, SUM(amount) OVER (PARTITION BY user_id ORDER BY ts) AS running
 FROM payments;
 ```
 
-`OVER` supports `SUM/COUNT/AVG/MIN/MAX`, plus `FIRST_VALUE`, `LAST_VALUE` and
-`LAG(col[, offset])`, with an optional `ROWS/RANGE BETWEEN n PRECEDING AND CURRENT ROW`
-frame on the plain aggregates. A `RANGE` frame's `n` is in the units of the
+`OVER` supports `SUM/COUNT/AVG/MIN/MAX` and `ARRAY_AGG`, plus `FIRST_VALUE`,
+`LAST_VALUE` and `LAG(col[, offset])`; any other aggregate there is refused when
+the query is bound. The plain aggregates take an optional
+`ROWS/RANGE BETWEEN n PRECEDING AND CURRENT ROW` frame. A `RANGE` frame's `n` is in the units of the
 `ORDER BY` column: `RANGE BETWEEN 3600000 PRECEDING AND CURRENT ROW` is the last
 hour of an epoch-millisecond time, and an interval in seconds, minutes, hours or
 days counts milliseconds, so `RANGE BETWEEN INTERVAL '28' DAY PRECEDING AND

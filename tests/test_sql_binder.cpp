@@ -967,6 +967,46 @@ TEST(SqlBinder, OverRangeFrameTakesAnOffsetPastThirtyTwoBits) {
     EXPECT_THROW((void)offset("1.5"), TranslationError);
 }
 
+// The OVER operator computes SUM, COUNT, AVG, MIN, MAX and ARRAY_AGG. Any other
+// aggregate bound there and emitted no column at all, on either frame; it is
+// refused where it is written.
+TEST(SqlBinder, OverRefusesAnAggregateItsOperatorDoesNotCompute) {
+    Catalog cat;
+    register_events(cat);
+    for (const char* fn : {"STDDEV",
+                           "STDDEV_POP",
+                           "STDDEV_SAMP",
+                           "VARIANCE",
+                           "VAR_POP",
+                           "VAR_SAMP",
+                           "STRING_AGG",
+                           "LISTAGG",
+                           "COLLECT"}) {
+        for (const char* frame : {"", " ROWS BETWEEN 2 PRECEDING AND CURRENT ROW"}) {
+            const std::string sql = std::string{"SELECT *, "} + fn +
+                                    "(amount) OVER (PARTITION BY user_id ORDER BY ts" + frame +
+                                    ") AS x FROM evt";
+            SCOPED_TRACE(sql);
+            Binder b(cat);
+            try {
+                b.bind_select(as_select(parse(sql)));
+                ADD_FAILURE() << "bound";
+            } catch (const TranslationError& e) {
+                EXPECT_NE(std::string{e.what()}.find("is not computed in an OVER window"),
+                          std::string::npos)
+                    << e.what();
+            }
+        }
+    }
+    for (const char* fn : {"SUM", "COUNT", "AVG", "MIN", "MAX", "ARRAY_AGG"}) {
+        const std::string sql = std::string{"SELECT *, "} + fn +
+                                "(amount) OVER (PARTITION BY user_id ORDER BY ts) AS x FROM evt";
+        SCOPED_TRACE(sql);
+        Binder b(cat);
+        EXPECT_NO_THROW(b.bind_select(as_select(parse(sql))));
+    }
+}
+
 TEST(SqlBinder, OverBoundedFrameRejectedForNavigationFns) {
     Catalog cat;
     register_events(cat);

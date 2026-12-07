@@ -723,7 +723,8 @@ bool expected_refusal(const std::string& why, const std::string& column_type) {
         return column_type == "VARCHAR" || column_type == "BOOLEAN";
     }
     return why.find("DISTINCT is not supported inside an OVER aggregate") != std::string::npos ||
-           why.find(" OVER requires a single column argument") != std::string::npos;
+           why.find(" OVER requires a single column argument") != std::string::npos ||
+           why.find(" is not computed in an OVER window") != std::string::npos;
 }
 
 TEST(SqlTypeConformance, EveryAggregateIsOfItsDeclaredType) {
