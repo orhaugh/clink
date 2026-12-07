@@ -2365,15 +2365,27 @@ private:
             // state_) entry, exactly like the per-record path.
             const auto key = columnar_group_key_into(rb, key_cols, i, key_scratch_);
             auto git = by_group.find(key);
+            bool folded = false;
             for (auto [win_start, win_end] : windows_for_(ts)) {
                 if (win_end <= horizon)
                     continue;  // already-fired window: drop (matches fold_record_into_)
+                folded = true;
                 if (git == by_group.end()) {
                     git = by_group.emplace(std::string(key), std::map<std::int64_t, Slice>{}).first;
                 }
                 auto& slice = git->second[win_end];
                 slice.window_start = win_start;
                 slice.idxs.push_back(i);
+            }
+            // Fully late, as fold_record_into_ reports it. Only this record is
+            // read back as a row, with every column the batch carries.
+            if (!folded && report_late_) {
+                Row late;
+                for (int c = 0; c < rb.num_columns(); ++c) {
+                    late.values[rb.schema()->field(c)->name()] = row_columnar_detail::read_cell(
+                        rb.schema()->field(c)->type(), *rb.column(c), i);
+                }
+                emit_late_(late);
             }
         }
         // Fold each (group_key, window_end) slice into its bucket.
@@ -4061,8 +4073,19 @@ private:
             overlap_starts.push_back(it->first);
         }
         if (overlap_starts.empty()) {
-            if (session_too_late_(ts))
-                return;  // fresh session already purged: drop the late record
+            if (session_too_late_(ts)) {
+                // Fresh session already purged: drop the late record, reporting
+                // it as fold_session_ does, with every column the batch carries.
+                if (report_late_) {
+                    Row late;
+                    for (int c = 0; c < rb.num_columns(); ++c) {
+                        late.values[rb.schema()->field(c)->name()] = row_columnar_detail::read_cell(
+                            rb.schema()->field(c)->type(), *rb.column(c), one_idx[0]);
+                    }
+                    emit_late_(late);
+                }
+                return;
+            }
             Session s;
             s.start = ts;
             s.end = ts;

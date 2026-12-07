@@ -2610,6 +2610,135 @@ TEST(SqlRuntime, TumblingWindowLateRecordToDeadLetterQueue) {
     EXPECT_EQ(async_dlq.records().size(), 1u) << "async: exactly one late record reported";
 }
 
+namespace {
+
+// Two batches of JSON text with a watermark after each, for the columnar decode.
+class TwoBatchJsonSource final : public Source<std::string> {
+public:
+    TwoBatchJsonSource(std::vector<std::string> first,
+                       std::int64_t first_watermark,
+                       std::vector<std::string> second,
+                       std::int64_t second_watermark)
+        : first_(std::move(first)),
+          second_(std::move(second)),
+          first_watermark_(first_watermark),
+          second_watermark_(second_watermark) {}
+
+    bool produce(Emitter<std::string>& out) override {
+        if (this->cancelled() || done_) {
+            return false;
+        }
+        emit_(first_, first_watermark_, out);
+        emit_(second_, second_watermark_, out);
+        done_ = true;
+        return false;
+    }
+    [[nodiscard]] bool is_bounded() const noexcept override { return true; }
+    std::string name() const override { return "two_batch_json_src"; }
+
+private:
+    static void emit_(const std::vector<std::string>& lines,
+                      std::int64_t watermark,
+                      Emitter<std::string>& out) {
+        Batch<std::string> batch;
+        for (const auto& line : lines) {
+            batch.push(Record<std::string>{line});
+        }
+        out.emit_data(std::move(batch));
+        out.emit_watermark(Watermark{EventTime{watermark}});
+    }
+
+    std::vector<std::string> first_;
+    std::vector<std::string> second_;
+    std::int64_t first_watermark_;
+    std::int64_t second_watermark_;
+    bool done_ = false;
+};
+
+struct ColumnarWindowRun {
+    std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> sums;
+    std::vector<BadRecord> late;
+    int columnar_batches = 0;
+};
+
+// SUM(amt) per k over a window operator whose input is the columnar JSON decode,
+// with late_records_to_dlq on. Records (k=1): 5 at 1 and 7 at 3, a watermark
+// that closes them, then 100 at 2 (late) and 3 at `on_time_ts`.
+ColumnarWindowRun run_late_record_over_the_columnar_fold(const char* window_builder,
+                                                         const char* size_param,
+                                                         const char* size,
+                                                         std::int64_t on_time_ts,
+                                                         std::int64_t last_watermark) {
+    const auto* decode =
+        cluster::DagBuilderRegistry::default_instance().find("json_string_to_row_columnar");
+    const auto* window = cluster::DagBuilderRegistry::default_instance().find(window_builder);
+    if (decode == nullptr || window == nullptr) {
+        throw std::runtime_error("a builder the columnar window run needs is not registered");
+    }
+    Dag dag;
+    auto h = dag.add_source<std::string>(std::make_shared<TwoBatchJsonSource>(
+        std::vector<std::string>{R"({"k":1,"ts":1,"amt":5})", R"({"k":1,"ts":3,"amt":7})"},
+        10,
+        std::vector<std::string>{R"({"k":1,"ts":2,"amt":100})",
+                                 R"({"k":1,"ts":)" + std::to_string(on_time_ts) + R"(,"amt":3})"},
+        last_watermark));
+    clink::plugin::BuildContext decode_ctx;
+    decode_ctx.params["schema_columns"] = "k:i64;ts:i64;amt:i64";
+    auto decoded = (*decode)(dag, {std::any{h}}, decode_ctx);
+    auto probe = std::make_shared<ColumnarProbeOp>();
+    auto h_probe =
+        dag.add_operator<Row, Row>(std::any_cast<StageHandle<Row>>(decoded.main_handle), probe);
+    clink::plugin::BuildContext ctx;
+    ctx.params["time_column"] = "ts";
+    ctx.params[size_param] = size;
+    ctx.params["group_keys"] = "k";
+    ctx.params["group_key_outputs"] = "k";
+    ctx.params["aggregates"] = R"([{"name":"s","fn":"sum","input_column":"amt"}])";
+    ctx.params["late_records_to_dlq"] = "true";
+    auto windowed = (*window)(dag, {std::any{h_probe}}, ctx);
+    auto sink = std::make_shared<CollectingSink<Row>>();
+    dag.add_sink<Row>(std::any_cast<StageHandle<Row>>(windowed.main_handle), sink);
+    CapturingDeadLetterQueue dlq;
+    JobConfig cfg;
+    cfg.state_backend = std::make_shared<InMemoryStateBackend>();
+    cfg.dead_letter_queue = &dlq;
+    LocalExecutor exec(std::move(dag), std::move(cfg));
+    exec.run();
+    return ColumnarWindowRun{
+        window_relation(sink->collected_records()), dlq.records(), probe->columnar_batches()};
+}
+
+}  // namespace
+
+// The same reports where the window's input arrives columnar and every
+// aggregate is one the column-at-a-time fold does, which is the default for a
+// Kafka JSON table: those folds dropped a late record without reporting it.
+TEST(SqlRuntime, TumblingWindowLateRecordToDeadLetterQueueOnTheColumnarFold) {
+    ensure_sql_installed_once();
+    const auto run =
+        run_late_record_over_the_columnar_fold("tumbling_window_row", "size_ms", "10", 15, 30);
+    ASSERT_GT(run.columnar_batches, 0) << "the window's input did not arrive columnar";
+    const std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> want{{{1, 0}, 12},
+                                                                             {{1, 10}, 3}};
+    EXPECT_EQ(run.sums, want);
+    ASSERT_EQ(run.late.size(), 1u) << "exactly one late record reported";
+    EXPECT_EQ(run.late[0].connector, "sql_window");
+    EXPECT_NE(run.late[0].payload.find("\"amt\":100"), std::string::npos) << run.late[0].payload;
+}
+
+TEST(SqlRuntime, SessionWindowLateRecordToDeadLetterQueueOnTheColumnarFold) {
+    ensure_sql_installed_once();
+    const auto run =
+        run_late_record_over_the_columnar_fold("session_window_row", "gap_ms", "5", 20, 40);
+    ASSERT_GT(run.columnar_batches, 0) << "the window's input did not arrive columnar";
+    const std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> want{{{1, 1}, 12},
+                                                                             {{1, 20}, 3}};
+    EXPECT_EQ(run.sums, want);
+    ASSERT_EQ(run.late.size(), 1u) << "exactly one late record reported";
+    EXPECT_EQ(run.late[0].connector, "sql_session_window");
+    EXPECT_NE(run.late[0].payload.find("\"amt\":100"), std::string::npos) << run.late[0].payload;
+}
+
 // allowed_lateness_ms for session windows: the band holds session [1,3] open past
 // end+gap so a late record at ts=2 merges in (sum 112) before the single fire.
 TEST(SqlRuntime, SessionWindowAllowedLatenessHoldsAndIncludesLateRecord) {
