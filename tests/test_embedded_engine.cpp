@@ -268,6 +268,64 @@ TEST(EmbeddedEngine, BareSelectSingleColumnRunsOnRowChannel) {
     fs::remove(cap_path);
 }
 
+// The two forms a newcomer reaches for first: INSERT INTO a one-column table,
+// which was refused as a channel mismatch, and a bare SELECT over a file read
+// as lines of text, which had no sink to print to.
+TEST(EmbeddedEngine, AOneColumnInsertAndASelectOfTextLinesBothPrint) {
+    const auto tag = std::to_string(::getpid());
+    const auto in_path = fs::temp_directory_path() / ("clink_embed_first_in_" + tag + ".ndjson");
+    const auto cap_path = fs::temp_directory_path() / ("clink_embed_first_out_" + tag + ".txt");
+    fs::remove(in_path);
+    fs::remove(cap_path);
+    write_orders(in_path);
+
+    auto run = [&](const std::string& script) {
+        clink::embed::EngineOptions opts;
+        std::ostringstream err;
+        opts.err = &err;
+        clink::embed::EmbeddedEngine engine{std::move(opts)};
+        int rc = -1;
+        bool ok = false;
+        {
+            CaptureStdoutToFile cap(cap_path);
+            rc = engine.execute_script(script);
+            ok = (rc == 0) && engine.await_all();
+        }
+        EXPECT_EQ(rc, 0) << err.str();
+        EXPECT_TRUE(ok) << err.str();
+        return read_lines(cap_path);
+    };
+
+    {
+        const auto lines = run(orders_ddl(in_path) +
+                               "CREATE TABLE amounts (amount BIGINT) WITH (connector='print');"
+                               "INSERT INTO amounts SELECT amount FROM orders");
+        ASSERT_EQ(lines.size(), 5u);
+        std::int64_t amount_sum = 0;
+        for (const auto& l : lines) {
+            auto js = clink::config::parse(l);
+            ASSERT_TRUE(js.is_object()) << l;
+            amount_sum += static_cast<std::int64_t>(js.at("amount").as_number());
+        }
+        EXPECT_EQ(amount_sum, 72);
+    }
+    {
+        // The same file as lines of text: each comes out as it went in.
+        std::ifstream in(in_path);
+        std::vector<std::string> written;
+        for (std::string line; std::getline(in, line);) {
+            written.push_back(line);
+        }
+        auto lines = run("CREATE TABLE raw (line TEXT) WITH (connector='file', path='" +
+                         in_path.string() + "'); SELECT line FROM raw");
+        std::sort(written.begin(), written.end());
+        std::sort(lines.begin(), lines.end());
+        EXPECT_EQ(lines, written);
+    }
+    fs::remove(in_path);
+    fs::remove(cap_path);
+}
+
 TEST(EmbeddedEngine, ChangelogSelectPrintsKindPrefixes) {
     // TOP-1 per user via ROW_NUMBER produces a changelog (displaced rows
     // retract); the binder admits connector='print' for changelog SELECTs

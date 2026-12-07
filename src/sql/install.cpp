@@ -13530,6 +13530,20 @@ void install(clink::plugin::PluginRegistry& reg) {
                 "print_sink_row");
         });
 
+    // print_sink_string: the same sink for a table of text lines, which a bare
+    // SELECT over a single-TEXT-column table produces. Each record is printed
+    // as it is, one fwrite per line, flushed as it arrives.
+    reg.register_sink<std::string>(
+        "print_sink_string", [](const BuildContext& /*ctx*/) -> std::shared_ptr<Sink<std::string>> {
+            return std::make_shared<FunctionSink<std::string>>(
+                [](const std::string& record) {
+                    const std::string line = record + "\n";
+                    std::fwrite(line.data(), 1, line.size(), stdout);
+                    std::fflush(stdout);
+                },
+                "print_sink_string");
+        });
+
     // ---- Operators ----
 
     // assign_timestamps_row: extract the event-time column from each

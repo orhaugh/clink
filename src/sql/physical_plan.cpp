@@ -109,7 +109,32 @@ Channel channel_for_table(const TableDef& table) {
         return Channel::Row;
     if (table.columns.size() > 1)
         return Channel::Row;
+    // One column and no format: a TEXT column carries each record whole, as a
+    // line. A column of any other type cannot, so the table is one of typed
+    // rows that happens to have a single column, as INSERT INTO t SELECT id
+    // makes it.
+    if (table.columns.size() == 1 && !table.columns[0].type->Equals(*arrow::utf8()))
+        return Channel::Row;
     return Channel::String;
+}
+
+// Why a table is on the channel it is on, for the refusal below.
+std::string channel_reason(const TableDef& table, Channel ch) {
+    if (ch == Channel::String) {
+        return "'" + table.name +
+               "' has one TEXT column and no format, so it carries each record whole as a "
+               "line of text";
+    }
+    return "'" + table.name + "' carries typed rows";
+}
+
+// The first table a plan scans: the one decide_channel takes the channel from.
+const TableDef* first_scanned_table(const LogicalPlan& node) {
+    if (node.kind() == "Scan") {
+        return &static_cast<const LogicalScan&>(node).table();
+    }
+    auto inputs = node.inputs();
+    return inputs.empty() ? nullptr : first_scanned_table(*inputs[0]);
 }
 
 void check_string_channel_table(const TableDef& table) {
@@ -208,6 +233,10 @@ std::string string_sink_factory_for(const TableDef& table) {
     const auto& connector = require_property(table, "connector");
     if (connector == "file" || connector == "filesystem") {
         return "file_text_sink";
+    }
+    if (connector == "print") {
+        // A bare SELECT over a table of text lines prints them as they are.
+        return "print_sink_string";
     }
     if (connector == "kafka") {
         return "kafka_sink_string";
@@ -4169,9 +4198,20 @@ cluster::JobGraphSpec PhysicalPlanner::compile(const LogicalSink& root) const {
     Channel ch = decide_channel(root);
     Channel sink_ch = channel_for_table(root.table());
     if (ch != sink_ch) {
-        unsupported(
-            "source and sink tables must use the same channel (string vs row): "
-            "either both single-TEXT-column or both format='json'");
+        // The two sides have to agree on what a record is. Say which table is
+        // which and what to declare, since the table at fault is whichever one
+        // the author did not mean as lines of text.
+        const TableDef* source = first_scanned_table(root);
+        const TableDef& text_side = ch == Channel::String && source ? *source : root.table();
+        std::string message = "the source and the sink disagree on what a record is: ";
+        if (source != nullptr) {
+            message += "source " + channel_reason(*source, ch) + ", and ";
+        }
+        message += "sink " + channel_reason(root.table(), sink_ch) +
+                   ". To read or write typed rows, add format='json' to '" + text_side.name +
+                   "'; to pass whole lines through, give both tables one TEXT column and no "
+                   "format";
+        unsupported(message);
     }
     const std::string sink_id = compile_node(root, ch, spec, next_id, async_state_for_aggregation_);
     // Capture column-level lineage from the bound tree (column context is lost

@@ -4204,6 +4204,91 @@ TEST(SqlPhysical, InAndNotInEmitSemiJoinRow) {
     }
 }
 
+// A table with one column that is not TEXT is a table of typed rows: a column
+// of another type cannot carry a record whole as a line. INSERT INTO a
+// one-column table used to be refused as a channel mismatch.
+TEST(SqlPhysical, AOneColumnTableThatIsNotTextCarriesTypedRows) {
+    Catalog cat;
+    auto s = parse(
+        "CREATE TABLE clicks (user_id BIGINT, url TEXT) "
+        "WITH (connector='file', format='json', path='/tmp/clicks.ndjson');"
+        "CREATE TABLE ids (user_id BIGINT) WITH (connector='print');"
+        "CREATE TABLE just_ids (user_id BIGINT) "
+        "WITH (connector='file', path='/tmp/ids.ndjson')");
+    for (const auto& statement : s.statements) {
+        cat.register_table(std::get<ast::CreateTableStmt>(statement));
+    }
+    PhysicalPlanner pp;
+    {
+        auto plan = bind_insert(cat, "INSERT INTO ids SELECT user_id FROM clicks");
+        auto spec = pp.compile(static_cast<const LogicalSink&>(*plan));
+        EXPECT_NE(find_op(spec, "print_sink_row"), nullptr);
+    }
+    {
+        // As a source too: its records are JSON objects, as a wider table's are.
+        auto plan = bind_insert(cat, "INSERT INTO ids SELECT user_id FROM just_ids");
+        auto spec = pp.compile(static_cast<const LogicalSink&>(*plan));
+        EXPECT_NE(find_op(spec, "file_json_source"), nullptr);
+        EXPECT_NE(find_op(spec, "print_sink_row"), nullptr);
+    }
+}
+
+// A table of text lines against a table of typed rows is refused, and the
+// refusal names both tables, says which one is the lines of text, and what to
+// declare.
+TEST(SqlPhysical, ALineTableAgainstARowTableIsRefusedByName) {
+    Catalog cat;
+    auto s = parse(
+        "CREATE TABLE clicks (user_id BIGINT, url TEXT) "
+        "WITH (connector='file', format='json', path='/tmp/clicks.ndjson');"
+        "CREATE TABLE urls (url TEXT) WITH (connector='file', path='/tmp/urls.txt');"
+        "CREATE TABLE wide (url TEXT, n BIGINT) "
+        "WITH (connector='file', format='json', path='/tmp/wide.ndjson')");
+    for (const auto& statement : s.statements) {
+        cat.register_table(std::get<ast::CreateTableStmt>(statement));
+    }
+    PhysicalPlanner pp;
+    auto refusal = [&](const char* sql) {
+        auto plan = bind_insert(cat, sql);
+        try {
+            (void)pp.compile(static_cast<const LogicalSink&>(*plan));
+        } catch (const std::exception& e) {
+            return std::string{e.what()};
+        }
+        return std::string{"(compiled)"};
+    };
+    {
+        const auto message = refusal("INSERT INTO urls SELECT url FROM clicks");
+        EXPECT_NE(message.find("source 'clicks' carries typed rows"), std::string::npos) << message;
+        EXPECT_NE(message.find("sink 'urls' has one TEXT column and no format"), std::string::npos)
+            << message;
+        EXPECT_NE(message.find("add format='json' to 'urls'"), std::string::npos) << message;
+    }
+    {
+        const auto message = refusal("INSERT INTO wide SELECT url, 1 FROM urls");
+        EXPECT_NE(message.find("source 'urls' has one TEXT column and no format"),
+                  std::string::npos)
+            << message;
+        EXPECT_NE(message.find("add format='json' to 'urls'"), std::string::npos) << message;
+    }
+}
+
+// A table of text lines prints as it is: the print sink has a form for lines.
+TEST(SqlPhysical, ALineTablePrintsThroughTheLineSink) {
+    Catalog cat;
+    auto s = parse(
+        "CREATE TABLE lines (line TEXT) WITH (connector='file', path='/tmp/in.txt');"
+        "CREATE TABLE shown (line TEXT) WITH (connector='print')");
+    for (const auto& statement : s.statements) {
+        cat.register_table(std::get<ast::CreateTableStmt>(statement));
+    }
+    PhysicalPlanner pp;
+    auto plan = bind_insert(cat, "INSERT INTO shown SELECT line FROM lines");
+    auto spec = pp.compile(static_cast<const LogicalSink&>(*plan));
+    EXPECT_NE(find_op(spec, "file_text_source"), nullptr);
+    EXPECT_NE(find_op(spec, "print_sink_string"), nullptr);
+}
+
 // The Delta and Iceberg sinks write from subtask 0 alone, so the plan keeps
 // them on one subtask whatever parallelism the job is fanned out to, with the
 // operators in front fanning in. They used to fan out with the job, and every

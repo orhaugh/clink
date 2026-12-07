@@ -172,8 +172,8 @@ TEST(SqlCli, ParseErrorExitsNonZeroWithDiagnostic) {
 }
 
 TEST(SqlCli, TranslationErrorExitsNonZeroWithDiagnostic) {
-    // Channel mismatch: source is Row (format='json'), sink is String.
-    // Both endpoints are required to use the same channel.
+    // The source carries typed rows (format='json') and the sink lines of
+    // text. The two must agree, and the refusal says what to declare.
     auto result = run_compiler(
         "-e \"CREATE TABLE r_in (a BIGINT, b TEXT) WITH (connector='file', format='json', "
         "path='/x'); "
@@ -181,7 +181,8 @@ TEST(SqlCli, TranslationErrorExitsNonZeroWithDiagnostic) {
         "INSERT INTO s_out SELECT b FROM r_in\"");
     EXPECT_NE(result.exit_code, 0);
     EXPECT_NE(result.stderr_text.find("compile error"), std::string::npos);
-    EXPECT_NE(result.stderr_text.find("channel"), std::string::npos);
+    EXPECT_NE(result.stderr_text.find("add format='json' to 's_out'"), std::string::npos)
+        << result.stderr_text;
 }
 
 TEST(SqlCli, MissingArgsShowsUsage) {

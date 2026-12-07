@@ -170,14 +170,17 @@ Every column is nullable.
 
 clink moves records on one of two channels, chosen from the schema and options:
 
-- **Row channel**: set `format='json'`, or declare more than one column. This is
-  what you want almost always. Joins, `MATCH_RECOGNIZE` and the AI functions
-  require it.
+- **Row channel**: set `format='json'`, declare more than one column, or declare
+  one column that is not `TEXT`/`VARCHAR`. This is what you want almost always.
+  Joins, `MATCH_RECOGNIZE` and the AI functions require it.
 - **String channel**: a single `TEXT`/`VARCHAR` column with no `format='json'`,
-  for raw line-oriented data.
+  for raw line-oriented data. Each record is one line, carried as it is, and a
+  bare `SELECT` over such a table prints the lines unchanged.
 
-A table with more than one column and no `format='json'` is a compile error, so
-if in doubt, declare `format='json'`.
+A statement's source and sink must be on the same channel. One that reads typed
+rows and writes a table of lines, or the reverse, is refused when it is
+compiled, and the refusal names both tables and the one to add `format='json'`
+to. If in doubt, declare `format='json'`.
 
 ### Common options
 
