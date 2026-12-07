@@ -80,15 +80,14 @@ void usage() {
         << "Usage: clink <command> [--flags...]\n"
         << "\n"
         << "Commands:\n"
-        << "  run               Submit a compiled job .so to a running coordinator, or run a .sql\n"
-        << "                    script embedded in this process (`clink run job.sql`).\n"
-        << "  run-application   Start an in-process coordinator and run a job (alias of  "
-           "run-application).\n"
+        << "  run               Run a .sql script in this process (`clink run job.sql`), or\n"
+        << "                    submit a script or a compiled job .so to a running Coordinator.\n"
+        << "  run-application   Start an in-process Coordinator and run a job on it.\n"
         << "  cancel            Cancel an active job by id, abruptly - everything since the "
            "last checkpoint replays on restart.\n"
         << "  stop              Stop a job gracefully: drain, commit the tail at a final "
            "checkpoint, print the id to resume from.\n"
-        << "  savepoint         Trigger a synchronous savepoint (alias of  savepoint).\n"
+        << "  savepoint         Trigger a synchronous savepoint of a running job.\n"
         << "  check-savepoint   Inspect state-schema version stamps inside a savepoint file.\n"
         << "  state-diff        Compare two checkpoint datasets, or two snapshots.\n"
         << "  state-cat         List a checkpoint dataset, or dump a snapshot.\n"
@@ -104,7 +103,7 @@ void usage() {
         << "  flight-sql        Serve the embedded engine over Arrow Flight SQL.\n"
         << "  rescale           Change a running job's per-role parallelism.\n"
         << "  rescale-op        Rescale ONE operator within a job to a new parallelism.\n"
-        << "  list              List active and recently-completed jobs (alias of  list).\n"
+        << "  list              List active and recently-completed jobs.\n"
         << "  checkpoint-verify Verify a checkpoint directory's integrity; --repair mints\n"
         << "                    sidecars for a directory written before they existed.\n"
         << "  incident-collect  Gather one job's incident evidence into a portable bundle.\n"
@@ -124,6 +123,7 @@ void usage() {
         << "                    exits 1 on anything submission would refuse.\n"
         << "\n"
         << "Flags:\n"
+        << "  --version             The version and the commit this binary was built from.\n"
         << "  --capabilities        What THIS BINARY can do: connectors compiled in, their\n"
         << "                        declared delivery guarantees, and build surfaces.\n"
         << "  --capabilities-json   The same manifest as JSON.\n"
@@ -149,6 +149,16 @@ int main(int argc, char** argv) {
 #endif
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
         usage();
+        return 0;
+    }
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        const auto facts = clink::connectors::current_build_facts();
+        std::cout << "clink " << facts.clink_version;
+        if (!facts.git_sha.empty()) {
+            std::cout << " (commit " << facts.git_sha << (facts.git_clean ? "" : ", modified")
+                      << ")";
+        }
+        std::cout << "\n";
         return 0;
     }
     // The manifest describes the binary, so it must be produced AFTER the

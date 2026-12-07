@@ -157,7 +157,12 @@ std::string check_connector_availability(const JobGraphSpec& graph,
                           "' (op id '" + op.id + "') has no registered factory.\n\n" +
                           available_connectors_by_role();
         if (!entry->build_flag.empty()) {
-            msg += "\n\nRebuild with " + std::string(entry->build_flag) + "=ON.";
+            // Most readers of this did not build the binary: it came in a
+            // wheel, an image or an SDK. Say what would have it, either way.
+            msg += "\n\nThis build was compiled without it. A build from source takes -D" +
+                   std::string(entry->build_flag) +
+                   "=ON; among the published builds, the runtime image carries more connectors "
+                   "than the Python wheels, and `clink --capabilities` lists what a build has.";
         }
         return msg;
     }
