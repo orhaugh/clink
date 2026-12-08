@@ -24,6 +24,10 @@ system loader path, in that order. Reads on a
 collect stream block inside C and therefore do not respond to Ctrl-C until
 a batch arrives; `await_all` polls in slices so it stays interruptible and
 cancels the running jobs on KeyboardInterrupt.
+
+The engine logs warnings and errors to stderr. Set the CLINK_LOG_LEVEL
+environment variable (trace, debug, info, warn, error, off) before the first
+Engine is opened for more or less; info shows each task's lifecycle.
 """
 
 from __future__ import annotations
@@ -165,6 +169,11 @@ class Engine:
         fresh: bool = False,
         lib_path: str | None = None,
     ):
+        # An embedding program wants its results, warnings and errors, not the
+        # task lifecycle of the Coordinator and Worker inside it. The first
+        # engine in a process configures the log from this variable, so it
+        # must be set before the library loads; a value already set wins.
+        os.environ.setdefault("CLINK_LOG_LEVEL", "warn")
         self._lib = _bind(_load_library(lib_path))
         abi = self._lib.clink_abi_version()
         if abi != _ABI_VERSION:

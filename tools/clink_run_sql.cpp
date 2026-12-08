@@ -107,8 +107,9 @@ void usage() {
               << "                              Submit the SAME script to a running\n"
               << "                              Coordinator instead of running embedded.\n"
               << "\n"
-              << "Logging: set the CLINK_LOG_LEVEL env var (trace|debug|info|warn|error|off;\n"
-              << "default info), honoured by the embedded engine.\n";
+              << "Logging: an embedded run logs warnings and errors. Set the CLINK_LOG_LEVEL\n"
+              << "env var (trace|debug|info|warn|error|off) for more or less; info shows\n"
+              << "each task's lifecycle.\n";
 }
 
 // Accepts --flag=value and --flag value; returns false on a malformed
@@ -289,7 +290,11 @@ int clink_cmd_run_sql(int argc, char** argv) {
         return clink::sql::run_script(sql, catalog, opts, io, submit);
     }
 
-    // Embedded: the whole runtime in this process.
+    // Embedded: the whole runtime in this process. Someone running a script
+    // wants its rows, its warnings and its errors, not the task lifecycle of
+    // the Coordinator and Worker this process happens to contain, so the log
+    // starts at warn. Only defaulted: an explicit CLINK_LOG_LEVEL still wins.
+    ::setenv("CLINK_LOG_LEVEL", "warn", /*overwrite=*/0);
     clink::embed::EngineOptions eopts;
     eopts.parallelism = args.parallelism;
     eopts.slots = args.slots;

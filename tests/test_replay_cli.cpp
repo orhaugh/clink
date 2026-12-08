@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -533,6 +534,39 @@ TEST(ReplayCli, TruncatedCaptureReplaysSurvivingPrefixDeterministically) {
     const auto verify = whole_job_verify(cli, dir, "capture_trunc");
     EXPECT_EQ(verify.exit_code, 0) << verify.output;
     EXPECT_NE(verify.output.find("deterministic"), std::string::npos) << verify.output;
+
+    fs::remove_all(dir);
+}
+
+// A script run prints its rows, its warnings and its errors. The lifecycle of
+// the Coordinator and Worker inside the process is info, which a run shows
+// only when asked.
+TEST(ReplayCli, AScriptRunLogsWarningsAndErrorsUnlessToldOtherwise) {
+    const std::string cli = CLINK_CLI_BINARY;
+    const auto dir =
+        fs::temp_directory_path() / ("clink_run_log_level_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    write_file(dir / "in.jsonl", "{\"a\":1}\n{\"a\":2}\nnot json\n");
+    write_file(dir / "job.sql",
+               "CREATE TABLE src (a BIGINT) WITH (connector='file', format='json', path='" +
+                   (dir / "in.jsonl").string() +
+                   "');\n"
+                   "CREATE TABLE out (a BIGINT) WITH (connector='print');\n"
+                   "INSERT INTO out SELECT a FROM src;\n");
+    const std::string run = cli + " run " + (dir / "job.sql").string();
+
+    const auto quiet = run_cmd("env -u CLINK_LOG_LEVEL " + run);
+    EXPECT_EQ(quiet.exit_code, 0) << quiet.output;
+    EXPECT_EQ(quiet.output.find("[info]"), std::string::npos) << quiet.output;
+    EXPECT_NE(quiet.output.find("\"a\":2"), std::string::npos) << quiet.output;
+    // The warning about the line that is not JSON still reaches the reader.
+    EXPECT_NE(quiet.output.find("[warning]"), std::string::npos) << quiet.output;
+    EXPECT_NE(quiet.output.find("not a JSON object"), std::string::npos) << quiet.output;
+
+    const auto told = run_cmd("env CLINK_LOG_LEVEL=info " + run);
+    EXPECT_EQ(told.exit_code, 0) << told.output;
+    EXPECT_NE(told.output.find("[info]"), std::string::npos) << told.output;
 
     fs::remove_all(dir);
 }

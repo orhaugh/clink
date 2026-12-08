@@ -87,6 +87,12 @@ must not spawn logging threads it cannot promise to join. A host application
 that initialised `clink::logging` before opening an engine keeps its own
 configuration.
 
+`clink run <file>.sql` and pyclink's `Engine` set the level to `warn` when the
+variable is unset, so a run prints its results, its warnings and its errors
+and not each task's lifecycle; `CLINK_LOG_LEVEL=info` brings that back. The
+C++ `EmbeddedEngine` and libclink's C ABI keep the `info` default, since their
+host decides what its log carries.
+
 ### Resuming after a restart
 
 An embedded run is one process, so a crash or a kill takes its coordinator,
