@@ -37,6 +37,23 @@ namespace {
     throw TranslationError(msg, pos);
 }
 
+// Where an expression starts in the script, or 0 for a node the parser did
+// not place. Every alternative that has a location carries it as `loc`,
+// directly or behind the pointer the variant holds.
+int expr_pos(const ast::Expression& expr) {
+    return std::visit(
+        [](const auto& node) -> int {
+            if constexpr (requires { node.loc.pos; }) {
+                return node.loc.pos;
+            } else if constexpr (requires { node->loc.pos; }) {
+                return node ? node->loc.pos : 0;
+            } else {
+                return 0;
+            }
+        },
+        expr);
+}
+
 // Detect `SELECT <fn>(*) FROM <table>` where <fn>
 // is a registered async lookup. Returns (function_name, source table
 // ref) so bind_insert can lower it to Scan -> AsyncMap -> Sink. The
@@ -329,7 +346,7 @@ clink::config::JsonValue lower_value_expr(const ast::Expression& expr,
                     (suggestion.empty() ? std::string{} : " (did you mean " + suggestion + "()?)") +
                     ". clink implements a fixed set of scalar functions; register a "
                     "user-defined function with CREATE FUNCTION if you need another.",
-                0);
+                fc.loc.pos);
         }
         JsonObject obj;
         const bool udf = ScalarFunctionRegistry::global().lookup(fc.name).has_value();
@@ -475,7 +492,7 @@ clink::config::JsonValue lower_value_expr(const ast::Expression& expr,
     // the predicate-shaped lower_predicate helper above so the runtime
     // can produce a bool value. This is not yet reconciled with
     // three-valued semantics.
-    bind_error("expression kind not supported in SELECT", 0);
+    bind_error("expression kind not supported in SELECT", expr_pos(expr));
 }
 
 // #56 decimal type helpers ---------------------------------------------------
@@ -1076,7 +1093,7 @@ const char* mirrored_predicate_op(ast::BinOp op) {
 // limited to column refs and string literals).
 std::string resolve_column_name(const ast::Expression& expr, const TableDef& source) {
     if (!std::holds_alternative<ast::ColumnRef>(expr)) {
-        bind_error("WHERE predicate must compare a column reference", 0);
+        bind_error("WHERE predicate must compare a column reference", expr_pos(expr));
     }
     const auto& ref = std::get<ast::ColumnRef>(expr);
     if (ref.is_star || ref.parts.empty()) {
@@ -1125,7 +1142,7 @@ clink::config::JsonValue literal_to_json(const ast::Expression& expr) {
     if (std::holds_alternative<ast::NullLiteral>(expr)) {
         return clink::config::JsonValue{nullptr};
     }
-    bind_error("WHERE predicate RHS must be a literal", 0);
+    bind_error("WHERE predicate RHS must be a literal", expr_pos(expr));
 }
 
 // Is this operand one of the literal forms literal_to_json accepts?
@@ -1289,7 +1306,7 @@ clink::config::JsonValue lower_predicate(const ast::Expression& expr, const Tabl
             return JsonValue{std::move(obj)};
         }
     }
-    bind_error("WHERE predicate kind not supported", 0);
+    bind_error("WHERE predicate kind not supported", expr_pos(expr));
 }
 
 // Inc 4: flatten a top-level AND into its conjuncts. A non-AND
@@ -2351,7 +2368,8 @@ namespace {
 // when the ref isn't of the form alias.col.
 std::pair<std::string, std::string> qualified_column(const ast::Expression& expr) {
     if (!std::holds_alternative<ast::ColumnRef>(expr)) {
-        bind_error("interval join condition expects qualified column refs (alias.col)", 0);
+        bind_error("interval join condition expects qualified column refs (alias.col)",
+                   expr_pos(expr));
     }
     const auto& cr = std::get<ast::ColumnRef>(expr);
     if (cr.parts.size() != 2) {

@@ -35,6 +35,20 @@ single process. Two flags matter for production runs:
 
 See [Embedded execution](internals/embedded.md) for the full CLI.
 
+A script that does not compile says where. A syntax error, or a name the
+binder cannot resolve, is given by line and column with the line under it:
+
+```text
+compile error at line 5, column 12: column not found in orders: amuont
+         SUM(amuont) AS t
+             ^
+```
+
+An error about a statement as a whole, such as an `INSERT` whose columns do
+not match its sink's, names the statement instead: `compile error in the
+statement at line 7, column 1: ...`. A script passed on one line with `-e` is
+shown as a window around the column.
+
 ### Several statements as one job
 
 Each `INSERT` starts a job of its own. To run several as one job, put them in a

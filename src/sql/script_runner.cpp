@@ -1,5 +1,6 @@
 #include "clink/sql/script_runner.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -7,7 +8,9 @@
 #include <cstdlib>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -157,6 +160,106 @@ SubmitFn make_print_submit(std::ostream& out) {
     };
 }
 
+namespace {
+
+// Where in the script an error is, for a reader: the line and column of a
+// 1-based byte offset, and the line itself with a caret under the column. A
+// long line (a whole script passed with -e) is shown as a window around the
+// column. Columns count characters, not bytes, so the caret lines up under
+// text that is not ASCII.
+struct ScriptPosition {
+    std::size_t line{0};
+    std::size_t column{0};
+    std::string excerpt;  // two lines, each indented and ending in a newline
+};
+
+std::optional<ScriptPosition> locate(const std::string& sql, int pos) {
+    if (pos <= 0 || static_cast<std::size_t>(pos) > sql.size() + 1) {
+        return std::nullopt;
+    }
+    const auto at = static_cast<std::size_t>(pos) - 1;
+    std::size_t line_begin = 0;
+    std::size_t line_no = 1;
+    for (std::size_t i = 0; i < at; ++i) {
+        if (sql[i] == '\n') {
+            ++line_no;
+            line_begin = i + 1;
+        }
+    }
+    auto line_end = sql.find('\n', line_begin);
+    if (line_end == std::string::npos) {
+        line_end = sql.size();
+    }
+    const auto is_continuation = [](char c) {
+        return (static_cast<unsigned char>(c) & 0xC0U) == 0x80U;
+    };
+    // The line as characters, so a window never cuts one in half.
+    std::vector<std::string> chars;
+    std::size_t column = 0;  // 0-based index of the character at `at`
+    for (std::size_t i = line_begin; i < line_end; ++i) {
+        if (i == at) {
+            column = chars.size();
+        }
+        const char c = sql[i];
+        if (is_continuation(c) && !chars.empty()) {
+            chars.back().push_back(c);
+        } else {
+            chars.emplace_back(1, (c == '\t' || c == '\r') ? ' ' : c);
+        }
+    }
+    if (at >= line_end) {
+        column = chars.size();
+    }
+    constexpr std::size_t kWidth = 100;
+    constexpr std::size_t kBefore = 60;
+    std::size_t first = 0;
+    std::size_t last = chars.size();
+    if (chars.size() > kWidth) {
+        first = column > kBefore ? column - kBefore : 0;
+        last = std::min(chars.size(), first + kWidth);
+    }
+    ScriptPosition where;
+    where.line = line_no;
+    where.column = column + 1;
+    std::string text = first > 0 ? "..." : "";
+    const std::size_t lead = text.size();
+    for (std::size_t i = first; i < last; ++i) {
+        text += chars[i];
+    }
+    if (last < chars.size()) {
+        text += "...";
+    }
+    where.excerpt = "  " + text + "\n  " + std::string(lead + (column - first), ' ') + "^\n";
+    return where;
+}
+
+// One error line and, when the position is known, the excerpt under it. A
+// position the binder or planner could not give falls back to the statement
+// being compiled, which is said as such, so the reader is never pointed at
+// "position 0".
+void report_script_error(std::ostream& err,
+                         std::string_view kind,
+                         const std::string& sql,
+                         int pos,
+                         int statement_pos,
+                         std::string_view message) {
+    if (const auto where = locate(sql, pos)) {
+        err << kind << " at line " << where->line << ", column " << where->column << ": " << message
+            << "\n"
+            << where->excerpt;
+        return;
+    }
+    if (const auto where = locate(sql, statement_pos)) {
+        err << kind << " in the statement at line " << where->line << ", column " << where->column
+            << ": " << message << "\n"
+            << where->excerpt;
+        return;
+    }
+    err << kind << ": " << message << "\n";
+}
+
+}  // namespace
+
 int run_script(const std::string& sql,
                Catalog& catalog,
                const ScriptRunOptions& opts,
@@ -166,6 +269,11 @@ int run_script(const std::string& sql,
     auto& err = *io.err;
     Binder binder(catalog);
     PhysicalPlanner planner;
+    // The statement being compiled, for an error that carries no position.
+    int statement_pos = 0;
+    // What to add to a position inside that statement: a statement set is
+    // parsed on its own, so its nodes count from the start of its body.
+    int statement_offset = 0;
 
     try {
         auto script = parse(sql);
@@ -375,6 +483,7 @@ int run_script(const std::string& sql,
             std::vector<cluster::JobGraphSpec> specs;
             std::string targets;
             for (std::size_t i = first; i < last; ++i) {
+                statement_pos = i < script.statement_starts.size() ? script.statement_starts[i] : 0;
                 if (!std::holds_alternative<ast::InsertStmt>(script.statements[i])) {
                     err << "error: a statement set holds INSERT statements only\n";
                     return 1;
@@ -396,6 +505,9 @@ int run_script(const std::string& sql,
             return submit(spec, opts.job_name);
         };
         for (std::size_t si = 0; si < script.statements.size(); ++si) {
+            statement_pos = si < script.statement_starts.size() ? script.statement_starts[si] : 0;
+            statement_offset =
+                si < script.statement_offsets.size() ? script.statement_offsets[si] : 0;
             if (!script.statement_sets.empty() && script.statement_sets[si] >= 0) {
                 std::size_t last = si;
                 while (last < script.statements.size() &&
@@ -738,10 +850,11 @@ int run_script(const std::string& sql,
         }
         return 0;
     } catch (const ParseError& e) {
-        err << "parse error at position " << e.cursor_position() << ": " << e.what() << "\n";
+        report_script_error(err, "parse error", sql, e.cursor_position(), 0, e.what());
         return 1;
     } catch (const TranslationError& e) {
-        err << "compile error at position " << e.cursor_position() << ": " << e.what() << "\n";
+        const int pos = e.cursor_position() > 0 ? e.cursor_position() + statement_offset : 0;
+        report_script_error(err, "compile error", sql, pos, statement_pos, e.what());
         return 1;
     } catch (const std::exception& e) {
         err << "error: " << e.what() << "\n";

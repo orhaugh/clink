@@ -1,8 +1,12 @@
+#include <sstream>
+#include <string>
 #include <variant>
 
 #include <gtest/gtest.h>
 
+#include "clink/sql/catalog.hpp"
 #include "clink/sql/parser.hpp"
+#include "clink/sql/script_runner.hpp"
 
 namespace clink::sql {
 
@@ -557,6 +561,138 @@ TEST(SqlParser, SetOpsParseToSelectSetOp) {
     EXPECT_EQ(set_op_of("SELECT v FROM t INTERSECT ALL SELECT v FROM u"),
               ast::SelectSetOp::IntersectAll);
     EXPECT_EQ(set_op_of("SELECT v FROM t EXCEPT ALL SELECT v FROM u"), ast::SelectSetOp::ExceptAll);
+}
+
+// --- Where a script's error is ------------------------------------------
+
+namespace {
+
+// What a script that does not compile tells its author.
+std::string script_error(const std::string& sql) {
+    Catalog cat;
+    std::ostringstream out;
+    std::ostringstream err;
+    // Explain binds a bare SELECT, which a submission with no sink for it
+    // refuses before it is bound.
+    ScriptRunOptions opts;
+    opts.explain = true;
+    const ScriptIO io{.out = &out, .err = &err};
+    const int rc =
+        run_script(sql, cat, opts, io, [](const clink::cluster::JobGraphSpec&, const std::string&) {
+            return 0;
+        });
+    EXPECT_NE(rc, 0) << "the script compiled: " << sql;
+    return err.str();
+}
+
+const char* const kOrders =
+    "CREATE TABLE orders (user_id BIGINT, amount BIGINT)\n"
+    "  WITH (connector='file', format='json', path='/x');\n";
+
+}  // namespace
+
+TEST(SqlScriptErrors, AStatementsStartIsItsFirstTokenNotTheSpaceBeforeIt) {
+    const auto script = parse("SELECT 1;\n\n-- a comment\n  /* and another */ SELECT 2");
+    ASSERT_EQ(script.statement_starts.size(), 2u);
+    EXPECT_EQ(script.statement_starts[0], 1);
+    EXPECT_EQ(script.statement_starts[1], 45);
+}
+
+TEST(SqlScriptErrors, ANodesPositionCountsFromOne) {
+    const auto script = parse("SELECT a FROM t");
+    const auto& sel = std::get<ast::SelectStmt>(script.statements[0]);
+    EXPECT_EQ(std::get<ast::ColumnRef>(sel.target_list[0].expr).loc.pos, 8);
+}
+
+TEST(SqlScriptErrors, AnUnknownColumnIsShownOnItsLineWithACaretUnderIt) {
+    const auto err = script_error(std::string{kOrders} +
+                                  "-- caf\xC3\xA9 totals\n"
+                                  "SELECT user_id,\n"
+                                  "       SUM(amuont) AS t\n"
+                                  "FROM orders GROUP BY user_id;\n");
+    EXPECT_NE(err.find("compile error at line 5, column 12: "), std::string::npos) << err;
+    EXPECT_NE(err.find("\n         SUM(amuont) AS t\n"
+                       "             ^\n"),
+              std::string::npos)
+        << err;
+    EXPECT_EQ(err.find("position"), std::string::npos) << err;
+}
+
+TEST(SqlScriptErrors, ASyntaxErrorIsShownTheSameWay) {
+    const auto err = script_error("SELECT a FRM t;\n");
+    EXPECT_NE(err.find("parse error at line 1, column 14: "), std::string::npos) << err;
+    EXPECT_NE(err.find("\n  SELECT a FRM t;\n"
+                       "               ^\n"),
+              std::string::npos)
+        << err;
+}
+
+TEST(SqlScriptErrors, TheCaretCountsCharactersNotBytes) {
+    const auto err =
+        script_error(std::string{kOrders} + "SELECT '\xC3\xBC\xC3\xAF', nope FROM orders;\n");
+    EXPECT_NE(err.find("line 3, column 14: "), std::string::npos) << err;
+    EXPECT_NE(err.find("\n  SELECT '\xC3\xBC\xC3\xAF', nope FROM orders;\n"
+                       "               ^\n"),
+              std::string::npos)
+        << err;
+}
+
+TEST(SqlScriptErrors, AnUnknownFunctionIsPlaced) {
+    const auto err = script_error(std::string{kOrders} + "SELECT bogus(user_id) FROM orders;\n");
+    EXPECT_NE(err.find("compile error at line 3, column 8: bogus() is not a known function"),
+              std::string::npos)
+        << err;
+}
+
+TEST(SqlScriptErrors, AnErrorWithNoPositionOfItsOwnNamesItsStatement) {
+    const auto err =
+        script_error(std::string{kOrders} +
+                     "CREATE TABLE lines (line TEXT) WITH (connector='file', path='/y');\n"
+                     "\n"
+                     "INSERT INTO lines\n"
+                     "  SELECT user_id, amount FROM orders;\n");
+    EXPECT_NE(err.find("compile error in the statement at line 5, column 1: "), std::string::npos)
+        << err;
+    EXPECT_NE(err.find("\n  INSERT INTO lines\n  ^\n"), std::string::npos) << err;
+    EXPECT_EQ(err.find("position 0"), std::string::npos) << err;
+}
+
+TEST(SqlScriptErrors, AnErrorInsideAStatementSetIsPlacedInTheScript) {
+    const std::string head = std::string{kOrders} +
+                             "CREATE TABLE a (user_id BIGINT) WITH (connector='print');\n"
+                             "CREATE TABLE b (user_id BIGINT) WITH (connector='print');\n"
+                             "EXECUTE STATEMENT SET BEGIN\n"
+                             "  INSERT INTO a SELECT user_id FROM orders;\n";
+    const auto placed = script_error(head + "  INSERT INTO b SELECT usr_id FROM orders;\nEND;\n");
+    EXPECT_NE(placed.find("compile error at line 7, column 24: "), std::string::npos) << placed;
+    EXPECT_NE(placed.find("\n    INSERT INTO b SELECT usr_id FROM orders;\n"
+                          "                         ^\n"),
+              std::string::npos)
+        << placed;
+    // With no position of its own, it is its own statement that is named,
+    // not the first of the set.
+    const auto named =
+        script_error(head + "  INSERT INTO b SELECT user_id, amount FROM orders;\nEND;\n");
+    EXPECT_NE(named.find("compile error in the statement at line 7, column 3: "), std::string::npos)
+        << named;
+}
+
+TEST(SqlScriptErrors, AOneLineScriptIsShownAsAWindowAroundTheColumn) {
+    std::string ddl =
+        "CREATE TABLE orders (user_id BIGINT) WITH (connector='file', format='json', "
+        "path='/a/long/path/that/pushes/the/query/well/past/the/window/orders.ndjson'); ";
+    const auto err = script_error(ddl + "SELECT nope FROM orders;");
+    const auto column = std::to_string(ddl.size() + 8);
+    EXPECT_NE(err.find("compile error at line 1, column " + column + ": "), std::string::npos)
+        << err;
+    const auto text_at = err.find("\n  ...");
+    ASSERT_NE(text_at, std::string::npos) << err;
+    const auto caret_line = err.find('\n', text_at + 1);
+    ASSERT_NE(caret_line, std::string::npos);
+    const auto caret = err.find('^', caret_line);
+    ASSERT_NE(caret, std::string::npos);
+    // The caret sits under the first letter of the name that is wrong.
+    EXPECT_EQ(err.compare(text_at + 1 + (caret - caret_line - 1), 4, "nope"), 0) << err;
 }
 
 }  // namespace clink::sql

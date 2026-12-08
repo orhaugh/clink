@@ -749,6 +749,16 @@ struct Script {
     // END block it belongs to (0, 1, ... in script order), or -1. Empty when
     // the script has none. The statements of one set run as one job.
     std::vector<int> statement_sets;
+
+    // For each statement, the 1-based byte offset of its first token in the
+    // script, or 0 when the parser did not place it. An error that carries no
+    // position of its own is reported against its statement.
+    std::vector<int> statement_starts;
+
+    // For each statement, what to add to a position inside it to get a
+    // position in the script: the offset of the statement set it was cut
+    // from, 0 outside a set. Empty when the script has no set.
+    std::vector<int> statement_offsets;
 };
 
 }  // namespace clink::sql::ast

@@ -63,7 +63,9 @@ namespace {
 
 ast::Loc loc_from(const JsonValue& node) {
     if (node.is_object() && node.contains("location") && node.at("location").is_number()) {
-        return ast::Loc{static_cast<int>(node.at("location").as_number())};
+        // libpg_query counts a node's location from 0; a Loc counts from 1
+        // and keeps 0 for a node that has none.
+        return ast::Loc{static_cast<int>(node.at("location").as_number()) + 1};
     }
     return {};
 }
@@ -2238,6 +2240,14 @@ ast::Script translate_to_ast(std::string_view pg_json) {
     ast::Script script;
     for (const auto& outer : json.at("stmts").as_array()) {
         script.statements.push_back(translate_statement(outer));
+        // libpg_query gives where the statement's text begins, counted from 0
+        // and left out when it is 0. The parser moves it on to the first token.
+        int start = 0;
+        if (outer.is_object() && outer.contains("stmt_location") &&
+            outer.at("stmt_location").is_number()) {
+            start = static_cast<int>(outer.at("stmt_location").as_number());
+        }
+        script.statement_starts.push_back(start + 1);
     }
     return script;
 }
