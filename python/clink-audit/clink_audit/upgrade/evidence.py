@@ -1,4 +1,6 @@
-"""The evidence set, `clink-upgrade-evidence` version 1.
+"""The evidence set, `clink-upgrade-evidence`.
+
+Version 1 is the compiled job's set:
 
     evidence.json      what the set is: the test definition's SHA-256, the
                        baseline's identity, the savepoint (job, checkpoint,
@@ -12,6 +14,13 @@
     output/            what the baseline's sinks wrote before the savepoint
     reference.json     the independent reference's expected rows and states
 
+Version 2 is a SQL job's set (sqlgate.py describes what it holds): the same
+index and the same rules, with the SQL, the destination's definition, the
+retained source log and the reference's definition in place of the test
+definition, the input and the reference artifact. A release reads the
+versions in VERSIONS and refuses any other; each workflow then refuses a set
+of the other's version by name.
+
 The set's digest is the SHA-256 of evidence.json, recorded somewhere the set
 is not. Verification needs that digest: every file is then bound through
 evidence.json, a file it does not list is refused, and a link is never
@@ -24,10 +33,11 @@ import json
 import os
 import stat
 
-from . import EVIDENCE_FORMAT, EVIDENCE_VERSION
+from . import EVIDENCE_FORMAT, EVIDENCE_VERSION, SQL_EVIDENCE_VERSION
 from .builds import sha256_file
 
 INDEX = "evidence.json"
+VERSIONS = (EVIDENCE_VERSION, SQL_EVIDENCE_VERSION)
 
 
 class EvidenceInvalid(Exception):
@@ -61,10 +71,10 @@ def file_table(root):
             for rel in walk(root) if rel != INDEX}
 
 
-def write_index(root, doc):
+def write_index(root, doc, version=EVIDENCE_VERSION):
     doc = dict(doc)
     doc["format"] = EVIDENCE_FORMAT
-    doc["version"] = EVIDENCE_VERSION
+    doc["version"] = version
     doc["files"] = file_table(root)
     text = (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode()
     with open(os.path.join(root, INDEX), "wb") as f:
@@ -92,11 +102,15 @@ def verify(root, digest):
         doc = json.loads(text)
     except ValueError as e:
         raise EvidenceInvalid("%s is not JSON: %s" % (INDEX, e))
+    if not isinstance(doc, dict):
+        raise EvidenceInvalid("%s is not an object" % INDEX)
     if doc.get("format") != EVIDENCE_FORMAT:
         raise EvidenceUnsupported("format %r, not %r" % (doc.get("format"), EVIDENCE_FORMAT))
-    if doc.get("version") != EVIDENCE_VERSION:
-        raise EvidenceUnsupported("version %r of %s; this release reads version %d"
-                                  % (doc.get("version"), EVIDENCE_FORMAT, EVIDENCE_VERSION))
+    if doc.get("version") not in VERSIONS:
+        raise EvidenceUnsupported("version %r of %s; this release reads version%s %s"
+                                  % (doc.get("version"), EVIDENCE_FORMAT,
+                                     "" if len(VERSIONS) == 1 else "s",
+                                     " and ".join(str(v) for v in VERSIONS)))
     listed = doc.get("files") or {}
     present = [r for r in walk(root) if r != INDEX]
     extra = sorted(set(present) - set(listed))

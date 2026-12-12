@@ -46,6 +46,19 @@ LOOPBACK_PROFILE = ('(version 1)(allow default)(deny network*)'
                     '(allow network-outbound (remote ip "localhost:*"))'
                     '(allow network* (remote unix-socket))')
 
+
+def loopback_ports_profile(ports):
+    """The loopback profile with connections allowed to these ports alone.
+    Binding and accepting stay open on loopback: a process may serve, and
+    reach only what is named."""
+    return ('(version 1)(allow default)(deny network*)'
+            '(allow network-bind (local ip "localhost:*"))'
+            '(allow network-inbound (local ip "localhost:*"))'
+            + "".join('(allow network-outbound (remote ip "localhost:%d"))' % int(p)
+                      for p in sorted(set(ports)))
+            + '(allow network* (remote unix-socket))')
+
+
 _PROBE = ("import sys, urllib.request\n"
           "urllib.request.urlopen(sys.argv[1], timeout=3).read()\n")
 

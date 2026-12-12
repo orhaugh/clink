@@ -23,6 +23,8 @@ import re
 import struct
 from decimal import Decimal, InvalidOperation
 
+from . import exact
+
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
 _INT_BITS = {"Int8": 8, "Int16": 16, "Int32": 32, "Int64": 64}
 _UINT_BITS = {"UInt8": 8, "UInt16": 16, "UInt32": 32, "UInt64": 64}
@@ -141,12 +143,18 @@ def cell(value, column_type):
                             % (t.spelling, value))
         try:
             d = Decimal(value) if not isinstance(value, Decimal) else value
-            scaled = d.scaleb(t.scale)
         except (InvalidOperation, TypeError, ValueError) as e:
             raise CellError("%r is not a decimal" % (value,)) from e
-        if not d.is_finite() or scaled != scaled.to_integral_value():
+        if not d.is_finite():
             raise CellError("%s is not exact at scale %d" % (value, t.scale))
-        unscaled = int(scaled)
+        # Exactly, whatever the caller's decimal context: the default one
+        # keeps 28 digits, and a Decimal(38, s) column holds 38.
+        try:
+            unscaled = exact.unscaled(d, t.scale)
+        except exact.NotExact as e:
+            raise CellError("%s cannot be held exactly: %s" % (value, e)) from e
+        if unscaled is None:
+            raise CellError("%s is not exact at scale %d" % (value, t.scale))
         if len(str(abs(unscaled))) > t.precision:
             raise CellError("%s has more than %d digits" % (value, t.precision))
         return "D%d@%d" % (unscaled, t.scale)

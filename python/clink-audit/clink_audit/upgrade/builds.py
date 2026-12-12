@@ -1,7 +1,9 @@
 """A build under test, named by explicit paths, and its identity.
 
 A build is three files the operator names: `clink` (the CLI), `clink_node`
-(the Coordinator and Worker) and the job module compiled against that build.
+(the Coordinator and Worker) and, for the compiled job, the job module
+compiled against that build, or, for a SQL job, that build's
+`clink_submit_sql`, which plans the SQL and submits it.
 Nothing is taken from evidence: an evidence set records which build wrote it,
 and `check` compares that record with the build it is given; it never runs
 anything the record names.
@@ -17,7 +19,7 @@ import json
 import os
 import subprocess
 
-FILES = ("clink", "clink_node", "job")
+FILES = ("clink", "clink_node", "job", "submit_sql")
 
 
 class BuildError(ValueError):
@@ -37,16 +39,26 @@ def sha256_file(path, chunk=1 << 20):
 
 class Build:
     """`tools=True` names a build used only for its clink: the one that
-    exports, verifies and compares datasets, which is not under test."""
+    exports, verifies and compares datasets, which is not under test.
+    `sql=True` names a build that runs a SQL job: its third file is its
+    clink_submit_sql, which may be absent (a build without the SQL frontend
+    has none), and is then reported as a capability the build lacks."""
 
-    def __init__(self, name, clink, clink_node=None, job=None, tools=False):
+    def __init__(self, name, clink, clink_node=None, job=None, tools=False, submit_sql=None,
+                 sql=False):
         self.name = name
         self.paths = {}
-        wanted = (("clink", clink),) if tools else (("clink", clink), ("clink_node", clink_node),
-                                                    ("job", job))
+        if tools:
+            wanted = (("clink", clink),)
+        elif sql:
+            wanted = (("clink", clink), ("clink_node", clink_node)) + (
+                (("submit_sql", submit_sql),) if submit_sql else ())
+        else:
+            wanted = (("clink", clink), ("clink_node", clink_node), ("job", job))
         for k, p in wanted:
             if not p:
-                raise BuildError("--%s-%s is required" % (name, k.replace("_", "-")))
+                raise BuildError("--%s-%s is required" % (name, k.replace("_", "-").replace(
+                    "clink-node", "node")))
             p = os.path.abspath(p)
             if not os.path.isfile(p):
                 raise BuildError("%s %s: %s is not a file" % (name, k, p))
@@ -66,6 +78,10 @@ class Build:
     @property
     def job(self):
         return self.paths["job"]
+
+    @property
+    def submit_sql(self):
+        return self.paths.get("submit_sql")
 
     def measure(self, wrap, timeout_s=30):
         """Hashes the files and asks the build for its manifest. Returns the

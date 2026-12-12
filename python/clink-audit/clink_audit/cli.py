@@ -6,7 +6,7 @@
     clink-audit acknowledge --config=FILE --audit=ID --note=TEXT
     clink-audit acknowledge --config=FILE --checkpoints=N[-M] --note=TEXT
     clink-audit check-config --config=FILE
-    clink-audit upgrade record|check ...      upgrade validation (clink-audit upgrade --help)
+    clink-audit upgrade record|import|check ...   upgrade validation (clink-audit upgrade --help)
 
 Each cycle audits completed checkpoints of a Kafka -> clink -> ClickHouse
 record-wise job with the existing workflow: incident-collect, incident-scope,

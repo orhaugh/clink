@@ -9,10 +9,15 @@ and identified in the report.
 
 import json
 import os
+import re
 import shutil
+import signal
+import subprocess
+import tempfile
 import time
+import traceback
 
-from . import EXIT_FAIL, EXIT_NOT_ESTABLISHED, EXIT_PASS
+from . import EVIDENCE_VERSION, EXIT_FAIL, EXIT_NOT_ESTABLISHED, EXIT_PASS
 from . import compare, definition, evidence, reference, workload
 from .builds import Build
 from .cluster import Cluster, Limits, RunStopped
@@ -21,6 +26,38 @@ from .report import FAILED, PASSED, UNAVAILABLE, UNSUPPORTED, Report
 
 class Usage(Exception):
     pass
+
+
+# The exporter collects from a directory a live job writes its markers into.
+# It publishes nothing when one moved while it read, and says to collect
+# again: a completed checkpoint does not change, so the request is repeated,
+# a bounded number of times.
+EXPORT_TRIES = 4
+EXPORT_REFUSED = re.compile(r"state-export: refused \((\w+)\)")
+# Refusals that are the collection's own, and say nothing of the build whose
+# checkpoint it was: what could not be collected is not established.
+EXPORT_OWN = {"changed": "the job's directory changed while the tools build read it, in each of "
+                         "%d tries" % EXPORT_TRIES,
+              "bound": "it is past a bound of the exporter",
+              "timeout": "the exporter ran out of time",
+              "unsupported": "the exporter does not read part of it"}
+
+
+def export_refusal_kind(code, text):
+    """The kind the exporter gave its refusal, or None when it kept the
+    checkpoint or said nothing of the kind."""
+    m = EXPORT_REFUSED.search(text or "") if code != 0 else None
+    return m.group(1) if m else None
+
+
+def own_error(report, e, shown=str):
+    """Records an error of the workflow's own, which decides nothing about a
+    build: the checks it kept from running are not established. Returns the
+    sentence that says so. `shown` is applied to whatever is kept of it."""
+    report.facts["error"] = {"type": type(e).__name__, "message": shown(str(e)),
+                             "traceback": shown(traceback.format_exc())}
+    return ("the command stopped on an error of its own (%s: %s); what it had not yet checked "
+            "is not established" % (type(e).__name__, shown(str(e))[:600]))
 
 
 def _fresh(path, what):
@@ -47,24 +84,121 @@ class Gate:
     def tools(self, tools, *args, timeout_s=120):
         """Runs a build's clink outside any cluster: the tools build's dataset
         commands, or a build's own check-savepoint."""
-        import subprocess
+        return self.ended("the %s build's clink %s" % (tools.name, args[0]),
+                          self.run(tools.name, [tools.clink] + list(args), timeout_s=timeout_s))
+
+    @staticmethod
+    def ended(what, result):
+        """The result of a run whose answer a step cannot go on without. A
+        program that ran out of its own time, or wrote past the output bound,
+        reached a limit: that stops the step and decides nothing about what
+        the program was reading, so it is never read as the program's
+        refusal."""
+        code, _, err = result
+        if code is None:
+            raise RunStopped("timeout" if err.startswith("timed out") else "output",
+                             "%s %s" % (what, err))
+        return result
+
+    def run(self, name, command, timeout_s=120, env=None):
+        """Runs a program the caller selected, outside any cluster, under the
+        run's isolation and within the command's deadline. The program and
+        whatever it started are one process group, killed together when its
+        time is up, when the gate is interrupted or when it has written more
+        than the run's output bound; what it wrote is kept in files while it
+        runs, never in memory without a bound. Past the command's own
+        deadline nothing more is started, and a program it overtakes stops
+        the command: (None, "", why) is a program that ran out of its own
+        time or wrote too much, which decides nothing either."""
         if self.interrupted():
             raise RunStopped("interrupted", self.interrupted())
-        argv = self.isolation.wrap([tools.clink] + list(args))
-        left = max(1.0, min(timeout_s, self.deadline - time.monotonic()))
-        try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=left,
-                               stdin=subprocess.DEVNULL,
-                               env={"PATH": os.environ.get("PATH", ""), "CLINK_LOG_LEVEL": "off"})
-            code, out, err = r.returncode, r.stdout, r.stderr
-        except subprocess.TimeoutExpired:
-            code, out, err = None, "", "timed out after %g s" % left
-        self.commands.append({"build": tools.name, "argv": argv, "exit": code})
+        now = time.monotonic()
+        if now >= self.deadline:
+            raise RunStopped("timeout", "the command passed its time limit of %g s" % self.timeout_s)
+        argv = self.offline(list(command))
+        left = min(timeout_s, self.deadline - now)
+        by_command = left < timeout_s
+        e = {"PATH": os.environ.get("PATH", ""), "CLINK_LOG_LEVEL": "off"}
+        e.update(env or {})
+        bound = int(self.limits.max_output_mib * (1 << 20))
+        stopped = None
+        with tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+            def written():
+                return os.fstat(fout.fileno()).st_size + os.fstat(ferr.fileno()).st_size
+
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fout, stderr=ferr, env=e,
+                                 start_new_session=True)
+            give_up = time.monotonic() + left
+            try:
+                while True:
+                    try:
+                        p.wait(timeout=0.05)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if self.interrupted():
+                        stopped = "interrupted"
+                    elif time.monotonic() > give_up:
+                        stopped = "timed out"
+                    elif written() > bound:
+                        stopped = "over the output bound"
+                    if stopped:
+                        break
+            finally:
+                # The group, not the one process: a program that started
+                # another leaves nothing behind.
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                p.wait()
+            if stopped is None and written() > bound:
+                stopped = "over the output bound"
+            if stopped == "over the output bound":
+                stopped = "wrote more than the bound of %g MiB on its output" % (
+                    self.limits.max_output_mib)
+            fout.seek(0)
+            ferr.seek(0)
+            out = fout.read(bound).decode("utf-8", errors="replace")
+            err = ferr.read(bound).decode("utf-8", errors="replace")
+        code = p.returncode if stopped is None else None
+        self.commands.append({"build": name, "argv": argv, "exit": code})
+        if stopped == "interrupted":
+            raise RunStopped("interrupted", self.interrupted())
+        if stopped == "timed out":
+            if by_command:
+                raise RunStopped("timeout", "the command passed its time limit of %g s while %s "
+                                 "ran" % (self.timeout_s, os.path.basename(command[0])))
+            stopped = "timed out after %g s" % left
+        if stopped:
+            return None, "", stopped
         return code, out, err
 
+    def offline(self, argv):
+        """The wrap of a command run outside any cluster."""
+        return self.isolation.wrap(argv)
+
+    def state_export(self, tools, *args):
+        """The tools build's state-export of a completed checkpoint, asked
+        again while it refuses only because the job's directory changed under
+        it. Every try is in the commands kept; the last one is the answer."""
+        for attempt in range(EXPORT_TRIES):
+            code, o, e = self.tools(tools, "state-export", *args)
+            if export_refusal_kind(code, o + e) != "changed" or attempt + 1 == EXPORT_TRIES:
+                return code, o, e
+            time.sleep(0.25 * (attempt + 1))
+
     def export(self, tools, checkpoints, job, checkpoint, out):
-        code, o, e = self.tools(tools, "state-export", "--checkpoint-dir=%s" % checkpoints,
-                                "--job=%d" % job, "--checkpoint=%d" % checkpoint, "--out=%s" % out)
+        code, o, e = self.state_export(tools, "--checkpoint-dir=%s" % checkpoints,
+                                       "--job=%d" % job, "--checkpoint=%d" % checkpoint,
+                                       "--out=%s" % out)
+        kind = export_refusal_kind(code, o + e)
+        if kind in EXPORT_OWN:
+            # Not the build's doing and not its savepoint's: what could not
+            # be collected is not established, and is no failure.
+            raise RunStopped("collection", "checkpoint %d of job %d could not be collected: %s "
+                             "(%s)" % (checkpoint, job, EXPORT_OWN[kind],
+                                       (e or o).strip().split("\n")[-1][-300:]))
         digest = None
         for line in (o + e).split("\n"):
             if line.strip().startswith("digest "):
@@ -81,7 +215,13 @@ class Gate:
     def cluster(self, build, root):
         c = Cluster(build, self.isolation.wrap, root, self.limits, self.interrupted,
                     commands=self.commands)
-        c.deadline = min(c.deadline, self.deadline)
+        return self.within_deadline(c)
+
+    def within_deadline(self, c):
+        """A run ends with the command, when that comes first."""
+        if self.deadline < c.deadline:
+            c.deadline = self.deadline
+            c.limit_text = "the command's time limit of %g s" % self.timeout_s
         return c
 
 
@@ -258,6 +398,10 @@ def check(args, isolation, interrupted):
         _check(defn, defn_error, args, baseline, candidate, tools, gate, report, out)
     except RunStopped as e:
         report.fill_unavailable("not run: %s (%s)" % (e.kind, e.detail))
+    except Usage:
+        raise
+    except Exception as e:  # noqa: BLE001 - reported, and never read as a verdict
+        report.fill_unavailable("not run: " + own_error(report, e))
     finally:
         why = interrupted()
         report.fill_unavailable("not run: %s" % ("interrupted (%s)" % why if why else
@@ -283,6 +427,12 @@ def _check(defn, defn_error, args, baseline, candidate, tools, gate, report, out
         return
     try:
         doc = evidence.verify(ev_root, args.evidence_digest)
+        if doc.get("version") != EVIDENCE_VERSION:
+            report.set("evidence.integrity", UNSUPPORTED,
+                       "the evidence is version %s of its format, a SQL job's set: check it with "
+                       "--sql and the SQL it was made for, not with a test definition"
+                       % doc.get("version"))
+            return
         with open(os.path.join(ev_root, "test.json"), "rb") as f:
             recorded_test = f.read()
         if doc["test"]["sha256"] != defn.sha256 or recorded_test != defn.text:

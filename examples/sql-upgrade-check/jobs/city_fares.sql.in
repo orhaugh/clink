@@ -1,0 +1,61 @@
+-- City fares: rides from Kafka into ten-second tumbling windows per city,
+-- written to ClickHouse through the native sink. Each window's row counts the
+-- city's completed and refunded rides, sums what was charged exactly (a
+-- refund counts against the city) and sums the seats taken. The watermark
+-- trails the least partition maximum of `ended_at` by two seconds; a ride
+-- reported for a window that has closed is dropped. A ride belongs to the
+-- window it ended in; `started_at` is carried and plays no part.
+--
+-- The @...@ values are the cluster the job runs against, filled in by whoever
+-- submits it.
+CREATE TABLE rides (
+    ride_id    BIGINT,
+    city       VARCHAR,
+    status     VARCHAR,
+    fare       DECIMAL(18, 2),
+    seats      BIGINT,
+    started_at BIGINT,
+    ended_at   BIGINT
+) WITH (
+    connector         = 'kafka',
+    format            = 'json',
+    brokers           = '@BROKERS@',
+    topic             = 'rides',
+    group_id          = 'city-fares',
+    auto_offset_reset = 'earliest',
+    event_time_column = 'ended_at',
+    watermark_lag_ms  = '2000'
+);
+
+CREATE TABLE city_fares (
+    city         VARCHAR,
+    window_start BIGINT,
+    window_end   BIGINT,
+    rides        BIGINT,
+    takings      DECIMAL(38, 2),
+    seats        BIGINT
+) WITH (
+    connector         = 'clickhouse',
+    format            = 'json',
+    insert_format     = 'native',
+    host              = '@CH_HOST@',
+    port              = '@CH_PORT@',
+    database          = '@CH_DATABASE@',
+    table             = 'city_fares',
+    user              = '@CH_USER@',
+    password          = 'env://CITY_FARES_CH_PASSWORD',
+    batch_interval_ms = '200'
+);
+
+INSERT INTO city_fares
+SELECT city,
+       window_start,
+       window_end,
+       COUNT(*)     AS rides,
+       SUM(charged) AS takings,
+       SUM(seats)   AS seats
+FROM (SELECT city, ended_at, seats,
+             CASE WHEN status = 'refunded' THEN -fare ELSE fare END AS charged
+      FROM rides
+      WHERE status IN ('completed', 'refunded')) AS billable
+GROUP BY TUMBLE(ended_at, INTERVAL '10' SECOND), city;

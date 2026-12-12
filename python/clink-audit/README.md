@@ -136,7 +136,7 @@ A windowed increment costs about the same as a record-wise audit, and stays flat
 
 ## Upgrade validation
 
-`clink-audit upgrade` answers another question with the same discipline: can a candidate build read the state a baseline build retained, restore the supported job from it and reproduce its checked results?
+`clink-audit upgrade` answers another question with the same discipline: can a candidate build read the state a baseline build retained, restore the job from it and reproduce its checked results? For the compiled job the workflow defines:
 
 ```bash
 clink-audit upgrade record --test=examples/upgrade-check/test.json --out=<fresh dir> --tools-clink=<clink> \
@@ -146,4 +146,23 @@ clink-audit upgrade check --test=... --evidence=<dir> --evidence-digest=<digest 
 ```
 
 Every path is explicit, and nothing the evidence names is run. The report keeps evidence integrity, build identity, schema, the restore, recovery, behaviour against the baseline and agreement with an independent reference as separate checks, and passes only when every required one passed (exit 0); a failure exits 1 and anything not established exits 3. The contract, the job it supports and what it does not establish are in [Upgrade validation](../../docs/internals/upgrade-validation.md); `examples/upgrade-check/` is its qualification.
+
+For a SQL job of yours within the supported subset (record-wise projections and filters, or one keyed event-time tumbling window with `COUNT(*)` and exact `SUM`, from Kafka into the ClickHouse native sink), the evidence is made from a savepoint that already exists, with the SQL and parallelism it was taken under, the destination table's definition and a retained log of the topic (`python -m clink_reference.retain`), and the check restores both builds from it:
+
+```bash
+clink-audit upgrade import --sql=<job.sql> --parallelism=<n> --destination-ddl=<table.sql> \
+    --checkpoint-dir=<the job's checkpoint directory> --job=<id> --checkpoint=<n> \
+    --source-log=<log dir> --history-from-job-start --out=<fresh dir> --tools-clink=<clink> \
+    --reference-cmd='<program>' --reference-file=<file> \
+    --baseline-clink=<clink> --baseline-node=<clink_node> --baseline-submit-sql=<clink_submit_sql>
+clink-audit upgrade check --sql=<job.sql> --evidence=<dir> --evidence-digest=<digest import printed> --out=<fresh dir> \
+    --tools-clink=<clink> --clickhouse-server=<clickhouse binary> --reference-cmd='<program>' --reference-file=<file> \
+    --baseline-...=... --candidate-clink=... --candidate-node=... --candidate-submit-sql=...
+```
+
+`record --sql` has the baseline take the savepoint over a retained log instead, for evidence prepared ahead of an upgrade. A restored job reads a replica of the log on loopback, held at the savepoint until the restore is proven, and writes to a database on a disposable ClickHouse server; the SQL's own endpoints are never contacted by a build, which the check establishes before one runs.
+
+`import` and `record` exit 0 when the set is written whole, and that is all the status says. Beside the digest they print what a check of the set will not establish: `reference.savepoint`, where the savepoint could not be compared with the reference, and `restore.exercised`, where the retained continuation does nothing with some of the savepoint's windows that would show a job to hold them: it neither closes them nor adds to their groups. A check of such a set is `not established` (exit 3) for those windows, however well the builds agree; retain the topic further and import again. The same line says which partitions' restored watermark progress the result depends on. No verdict is drawn from that, since a partition that goes on delivering supersedes its own progress, and a result shows nothing about progress it does not depend on. A limit reached and an error of the workflow's own are `not established` too, never a failure.
+
+The subset, the evidence, the restore proof, the checks and what a result covers are in [SQL jobs and existing savepoints](../../docs/internals/upgrade-validation.md#sql-jobs-and-existing-savepoints); `examples/sql-upgrade-check/` is its qualification.
 

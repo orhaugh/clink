@@ -36,6 +36,12 @@ state at the increment's checkpoint for the next:
                          state_in={"checkpoint": 41, "sha256": ...}) as w:
         write_result(w, result, output)
         w.finish(..., state_out={"checkpoint": 42, "sha256": sha})
+
+Upgrade validation of a SQL job (`clink-audit upgrade`) asks a reference of
+another shape, in the submodules it imports by name: `clink_reference.upgrade`
+computes a savepoint's open windows and a continuation's rows from a retained
+log, `clink_reference.retained` reads and captures that log, and
+`python -m clink_reference.retain` captures one from a topic.
 """
 
 from .artifact import (REFERENCE_FORMAT, REFERENCE_VERSION, WINDOW_INCREMENT_REFERENCE_VERSION,

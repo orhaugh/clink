@@ -6,7 +6,8 @@ decide: a timeout, a limit, an earlier failure it depends on) or unsupported
 (the evidence or a build asks for something this release does not validate).
 A failure stays a failure whatever else could not run. Informational checks
 (the baseline against the reference, raw bytes, replay) are reported and
-never decide. The result is:
+never decide. The compiled job and a SQL job have each their own table of
+checks below, under one rule. The result is:
 
     passed           every required check passed               exit 0
     failed           any check failed                          exit 1
@@ -50,9 +51,60 @@ INFORMATIONAL = (
 )
 
 
+# The checks of a SQL job's validation (sqlgate.py). The same verdicts and the
+# same result rule; the checks a SQL job adds are its plan, the relocation of
+# its endpoints, the disposable services, and the reference at the savepoint.
+SQL_REQUIRED = (
+    ("evidence.integrity", "the evidence is the set recorded, whole, and bound to the SQL, the "
+                           "configuration and the reference given"),
+    ("isolation", "loopback-only network isolation, proven before any build ran"),
+    ("builds.identity", "both builds identified by hash; the baseline is the build the evidence "
+                        "names"),
+    ("builds.capabilities", "both builds report the SQL frontend, the Kafka source and the "
+                            "ClickHouse native sink"),
+    ("services", "the disposable ClickHouse server answers on loopback, and the destination is "
+                 "created there as a plain MergeTree table"),
+    ("plan.supported", "each build binds the SQL to the supported shape, read from its own plan"),
+    ("relocation", "each restored job names only the check's replica and its disposable "
+                   "destination, and the savepoint holds no sink state to relocate"),
+    ("evidence.readable", "the tools build verifies the savepoint, and every row of it decodes"),
+    ("schema.candidate", "the candidate plans the operators that hold state under the identities "
+                         "and parameters the savepoint was written with"),
+    ("reference.savepoint", "the savepoint's logical state equals what the independent reference "
+                            "computes at its source positions"),
+    ("restore.exercised", "the bounded continuation exercises what was restored: it adds to "
+                          "each window open at the savepoint or closes it, and reads on from "
+                          "each partition or leaves its restored progress deciding the watermark"),
+    ("restore.baseline", "the baseline restored the savepoint: its sources resumed at the "
+                         "savepoint's positions and its state is the evidence's, before any "
+                         "continuation input was released"),
+    ("restore.candidate", "the candidate restored the savepoint: its sources resumed at the "
+                          "savepoint's positions and its state is the evidence's, before any "
+                          "continuation input was released"),
+    ("recovery.baseline", "the baseline completes the bounded continuation"),
+    ("recovery.candidate", "the candidate completes the bounded continuation"),
+    ("behaviour.output", "the candidate's continuation output equals the baseline's, as typed "
+                         "rows with duplicates kept"),
+    ("behaviour.state", "the candidate's final logical state equals the baseline's"),
+    ("reference.candidate", "the candidate's output and final state equal the independent "
+                            "reference's"),
+    ("evidence.unchanged", "the evidence is unchanged after both runs"),
+)
+SQL_INFORMATIONAL = (
+    ("reference.baseline", "the baseline's output and final state against the reference"),
+    ("state.raw", "the candidate's restored checkpoint against the evidence's, raw bytes "
+                  "(clink state-diff)"),
+    ("plan.differences", "how the candidate's plan differs from the baseline's outside the "
+                         "operators that hold state"),
+)
+
+
 class Report:
-    def __init__(self, kind):
+    def __init__(self, kind, required=REQUIRED, informational=INFORMATIONAL, scope=None):
         self.kind = kind
+        self.required = tuple(required)
+        self.informational = tuple(informational)
+        self.scope = scope
         self.checks = {}
         self.started = datetime.datetime.now(datetime.timezone.utc)
         self.facts = {}
@@ -71,13 +123,13 @@ class Report:
         return all(self.verdict(i) == PASSED for i in ids)
 
     def fill_unavailable(self, why):
-        for cid, _ in REQUIRED + INFORMATIONAL:
+        for cid, _ in self.required + self.informational:
             if cid not in self.checks:
                 self.set(cid, UNAVAILABLE, why)
 
     def result(self):
-        required = [cid for cid, _ in REQUIRED]
-        informational = {cid for cid, _ in INFORMATIONAL}
+        required = [cid for cid, _ in self.required]
+        informational = {cid for cid, _ in self.informational}
         # Any failure decides, required or recorded beside them; an
         # informational check is reported and never decides.
         if any(c["verdict"] == FAILED for cid, c in self.checks.items() if cid not in informational):
@@ -88,9 +140,9 @@ class Report:
 
     def document(self):
         result, code = self.result()
-        titles = dict(REQUIRED + INFORMATIONAL)
-        required = {cid for cid, _ in REQUIRED}
-        ordered = [cid for cid, _ in REQUIRED + INFORMATIONAL if cid in self.checks]
+        titles = dict(self.required + self.informational)
+        required = {cid for cid, _ in self.required}
+        ordered = [cid for cid, _ in self.required + self.informational if cid in self.checks]
         ordered += sorted(c for c in self.checks if c not in ordered)
         return {
             "format": REPORT_FORMAT,
@@ -100,10 +152,12 @@ class Report:
             "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "result": result,
             "exit": code,
-            "scope": ("compatibility of the candidate for this test definition, this evidence and "
-                      "this configuration; it is not a claim that every job or every checkpoint "
-                      "upgrades"),
-            "checks": [dict(self.checks[c], title=titles.get(c, ""), required=c in required)
+            "scope": self.scope or (
+                "compatibility of the candidate for this test definition, this evidence and "
+                "this configuration; it is not a claim that every job or every checkpoint "
+                "upgrades"),
+            "checks": [dict(self.checks[c], title=titles.get(c, ""), required=c in required,
+                            informational=c in dict(self.informational))
                        for c in ordered],
             **self.facts,
         }
@@ -127,17 +181,23 @@ def render_text(doc):
         if not ident:
             continue
         sr = ident.get("self_reported") or {}
-        lines.append("  %-9s %s, %s; clink %s, job %s" % (
+        files = ident.get("files", {})
+        third = "submit_sql" if "submit_sql" in files else "job"
+        lines.append("  %-9s %s, %s; clink %s, %s %s" % (
             name, sr.get("version") or "version unavailable", ident.get("provenance", ""),
-            ident["files"]["clink"]["sha256"][:12] if "clink" in ident.get("files", {}) else "-",
-            ident["files"]["job"]["sha256"][:12] if "job" in ident.get("files", {}) else "-"))
+            files["clink"]["sha256"][:12] if "clink" in files else "-",
+            third.replace("_", "-"), files[third]["sha256"][:12] if third in files else "-"))
     ev = doc.get("evidence") or {}
     if ev:
         lines.append("  evidence  %s, digest %s" % (ev.get("path", ""), (ev.get("digest") or "")[:16]))
+    for line in doc.get("subject_lines") or []:
+        lines.append("  %s" % line)
     lines.append("  scope     %s" % doc["scope"])
     for c in doc["checks"]:
         mark = {"passed": "ok  ", "failed": "FAIL", "unavailable": "n/a ", "unsupported": "uns "}[c["verdict"]]
-        lines.append("  %s %-20s %s%s" % (mark, c["id"], c["reason"], "" if c["required"] else " (informational)"))
+        note = "" if c["required"] else (" (informational)" if c.get("informational", True)
+                                         else " (recorded with the evidence)")
+        lines.append("  %s %-20s %s%s" % (mark, c["id"], c["reason"], note))
     lim = doc.get("limits")
     if lim:
         lines.append("  limits    %s" % ", ".join("%s=%s" % kv for kv in sorted(lim.items())))

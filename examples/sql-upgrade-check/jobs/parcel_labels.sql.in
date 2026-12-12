@@ -1,0 +1,63 @@
+-- Parcel labels: parcel scans from Kafka, filtered and reshaped record by
+-- record, written to ClickHouse through the native sink. A scan of a parcel
+-- sent by the express or standard service, with a weight, becomes one label:
+-- the depot in capitals, a weight band, the weight in kilograms, the declared
+-- value and the same in pence, whether the parcel is insured (declared at 100
+-- or more, or marked fragile), the note and the time of the scan.
+--
+-- The @...@ values are the cluster the job runs against.
+CREATE TABLE scans (
+    scan_id    BIGINT,
+    depot      VARCHAR,
+    service    VARCHAR,
+    weight_g   BIGINT,
+    declared   DECIMAL(12, 2),
+    fragile    BOOLEAN,
+    scanned_at TIMESTAMP(3),
+    note       VARCHAR
+) WITH (
+    connector         = 'kafka',
+    format            = 'json',
+    brokers           = '@BROKERS@',
+    topic             = 'parcel-scans',
+    group_id          = 'parcel-labels',
+    auto_offset_reset = 'earliest'
+);
+
+CREATE TABLE labels (
+    scan_id        BIGINT,
+    depot          VARCHAR,
+    band           VARCHAR,
+    weight_kg      DOUBLE,
+    declared       DECIMAL(12, 2),
+    declared_pence BIGINT,
+    insured        BOOLEAN,
+    note           VARCHAR,
+    scanned_at     TIMESTAMP(3)
+) WITH (
+    connector         = 'clickhouse',
+    format            = 'json',
+    insert_format     = 'native',
+    host              = '@CH_HOST@',
+    port              = '@CH_PORT@',
+    database          = '@CH_DATABASE@',
+    table             = 'labels',
+    user              = '@CH_USER@',
+    password          = 'env://PARCEL_LABELS_CH_PASSWORD',
+    batch_interval_ms = '150'
+);
+
+INSERT INTO labels
+SELECT scan_id,
+       UPPER(depot) AS depot,
+       CASE WHEN weight_g >= 20000 THEN 'heavy'
+            WHEN weight_g >= 2000 THEN 'standard'
+            ELSE 'light' END AS band,
+       CAST(weight_g AS DOUBLE PRECISION) / 1000 AS weight_kg,
+       declared,
+       CAST(declared * 100 AS BIGINT) AS declared_pence,
+       CASE WHEN declared >= 100 OR fragile THEN TRUE ELSE FALSE END AS insured,
+       note,
+       scanned_at
+FROM scans
+WHERE service IN ('express', 'standard') AND weight_g > 0;

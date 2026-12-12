@@ -1,0 +1,59 @@
+-- Shelf totals: stock movements from Kafka into four-second tumbling windows
+-- per warehouse and SKU. Each window's row counts the movements, sums the
+-- signed quantity moved (a pick is negative) and sums the movements' value
+-- exactly, to four decimal places. The watermark trails the least partition
+-- maximum of `moved_ms` by half a second, and a window stays open for a
+-- second and a half after the watermark passes its end, so a movement
+-- reported that late is still counted.
+--
+-- The @...@ values are the cluster the job runs against.
+CREATE TABLE movements (
+    movement_id BIGINT,
+    warehouse   VARCHAR,
+    sku         BIGINT,
+    quantity    BIGINT,
+    value       DECIMAL(38, 4),
+    moved_ms    BIGINT
+) WITH (
+    connector           = 'kafka',
+    format              = 'json',
+    brokers             = '@BROKERS@',
+    topic               = 'stock-movements',
+    group_id            = 'shelf-totals',
+    auto_offset_reset   = 'earliest',
+    event_time_column   = 'moved_ms',
+    watermark_lag_ms    = '500',
+    allowed_lateness_ms = '1500'
+);
+
+CREATE TABLE shelf_totals (
+    warehouse    VARCHAR,
+    sku          BIGINT,
+    opens_ms     BIGINT,
+    closes_ms    BIGINT,
+    movements    BIGINT,
+    net_quantity BIGINT,
+    net_value    DECIMAL(38, 4)
+) WITH (
+    connector         = 'clickhouse',
+    format            = 'json',
+    insert_format     = 'native',
+    host              = '@CH_HOST@',
+    port              = '@CH_PORT@',
+    database          = '@CH_DATABASE@',
+    table             = 'shelf_totals',
+    user              = '@CH_USER@',
+    password          = 'env://SHELF_TOTALS_CH_PASSWORD',
+    batch_interval_ms = '100'
+);
+
+INSERT INTO shelf_totals
+SELECT warehouse,
+       sku,
+       window_start  AS opens_ms,
+       window_end    AS closes_ms,
+       COUNT(*)      AS movements,
+       SUM(quantity) AS net_quantity,
+       SUM(value)    AS net_value
+FROM movements
+GROUP BY TUMBLE(moved_ms, INTERVAL '4' SECOND), warehouse, sku;

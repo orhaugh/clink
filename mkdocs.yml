@@ -203,6 +203,7 @@ nav:
       - design/014-incident-evidence-bundles.md
       - design/015-destination-reconciliation.md
       - design/016-repeated-audits.md
+      - design/017-sql-upgrade-validation.md
   - Examples:
       - consumer-examples/README.md
       - consumer-examples/fetchcontent/README.md

@@ -62,6 +62,8 @@ import os
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+from . import exact
+
 STATE_FORMAT = "clink-reference-window-state"
 STATE_VERSION = 1
 
@@ -390,7 +392,8 @@ class TumblingWindows:
                         if fn == "sum":
                             v = values.get(out_name)
                             if v is not None:
-                                w.sums[out_name] = w.sums.get(out_name, 0) + _exact(v, out_name)
+                                w.sums[out_name] = exact.add(w.sums.get(out_name, 0),
+                                                          _exact(v, out_name))
                 elif dropped:
                     counts["dropped_late"] += 1
                 else:

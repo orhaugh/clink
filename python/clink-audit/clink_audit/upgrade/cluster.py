@@ -23,12 +23,15 @@ import urllib.error
 import urllib.request
 
 POLL_S = 0.2
+# The variables of the caller's environment a build's process is started
+# with; a run adds only what it names itself (Cluster.env).
+PASSED_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "TZ")
 
 
 class RunStopped(Exception):
     def __init__(self, kind, detail):
         super().__init__("%s: %s" % (kind, detail))
-        self.kind = kind      # timeout | memory | output | crash | interrupted
+        self.kind = kind      # timeout | memory | output | crash | interrupted | collection
         self.detail = detail
 
 
@@ -97,9 +100,17 @@ def _signal_name(code):
 
 
 class Cluster:
-    def __init__(self, build, wrap, root, limits, interrupted, env=None, commands=None):
+    def __init__(self, build, wrap, root, limits, interrupted, env=None, commands=None, slots=16,
+                 narrow=None, reach=()):
         self.build = build
+        self.slots = int(slots)
         self.wrap = wrap
+        # narrow(ports) gives the wrap for a process that may connect only to
+        # those loopback ports; `reach` are the ports of the services a job
+        # uses beside the cluster's own. Without it every process runs under
+        # `wrap`.
+        self.narrow, self.reach = narrow, tuple(reach)
+        self.ports = []
         self.root = os.path.abspath(root)
         self.limits = limits
         self.interrupted = interrupted
@@ -109,6 +120,7 @@ class Cluster:
             os.makedirs(os.path.join(self.root, d), exist_ok=True)
         self.procs = {}
         self.deadline = time.monotonic() + limits.run_timeout_s
+        self.limit_text = "its time limit of %g s" % limits.run_timeout_s
         self.peak_rss_mib = 0.0
         self.expected_exit = False
         self.control = self.http = None
@@ -144,8 +156,7 @@ class Cluster:
                 raise RunStopped("crash", "%s %s exited unexpectedly (%s); its log is %s"
                                  % (self.build.name, name, how, self.path("logs", name + ".log")))
         if time.monotonic() > self.deadline:
-            raise RunStopped("timeout", "the run passed its time limit of %g s"
-                             % self.limits.run_timeout_s)
+            raise RunStopped("timeout", "the run passed %s" % self.limit_text)
         kib = _rss_kib([p.pid for p in self.procs.values() if p.poll() is None])
         if kib is None:
             raise RunStopped("memory", "the run's resident memory could not be read, so its bound "
@@ -171,17 +182,18 @@ class Cluster:
     # ---- processes -------------------------------------------------------------------
 
     def _env(self):
-        e = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "TZ") if k in os.environ}
+        e = {k: os.environ[k] for k in PASSED_ENV if k in os.environ}
         e.update(self.env)
         return e
 
     def _spawn(self, name, args):
-        log = open(self.path("logs", name + ".log"), "wb")
         argv = self.wrap([self.build.clink_node] + args)
         self.commands.append({"build": self.build.name, "argv": argv, "process": name})
-        self.procs[name] = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
-                                            stderr=subprocess.STDOUT, env=self._env(),
-                                            start_new_session=True, close_fds=True)
+        # The process keeps its own copy of the log's descriptor.
+        with open(self.path("logs", name + ".log"), "wb") as log:
+            self.procs[name] = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
+                                                stderr=subprocess.STDOUT, env=self._env(),
+                                                start_new_session=True, close_fds=True)
 
     def _health(self, port):
         try:
@@ -192,14 +204,18 @@ class Cluster:
 
     def start(self):
         self.control, self.http = free_port(), free_port()
+        wh, wp = free_port(), free_port()
+        self.ports = [self.control, self.http, wh, wp]
+        if self.narrow is not None:
+            self.wrap = self.narrow(self.ports + list(self.reach))
         self._spawn("coordinator", ["--role=coordinator", "--bind-host=127.0.0.1",
                                     "--port=%d" % self.control, "--http-port=%d" % self.http,
                                     "--ha-dir=%s" % self.path("ha")])
         self.wait(lambda: self._health(self.http), "the Coordinator to answer")
-        wh = free_port()
         self._spawn("worker-1", ["--role=worker", "--id=worker-1", "--coordinator-host=127.0.0.1",
-                                 "--coordinator-port=%d" % self.control, "--port=%d" % free_port(),
-                                 "--data-host=127.0.0.1", "--slots=16", "--http-port=%d" % wh])
+                                 "--coordinator-port=%d" % self.control, "--port=%d" % wp,
+                                 "--data-host=127.0.0.1", "--slots=%d" % self.slots,
+                                 "--http-port=%d" % wh])
         self.wait(lambda: self._health(wh), "the Worker to answer")
 
     def stop(self):
@@ -222,9 +238,19 @@ class Cluster:
 
     # ---- the build's own CLI -------------------------------------------------------------
 
-    def ctl(self, *args, timeout_s=60, env=None):
+    def ctl(self, *args, timeout_s=60, env=None, required=True):
         """Runs the build's clink against this cluster's Coordinator."""
-        argv = self.wrap([self.build.clink] + list(args))
+        return self.run([self.build.clink] + list(args), timeout_s=timeout_s, env=env,
+                        required=required)
+
+    def run(self, command, timeout_s=60, env=None, required=True):
+        """Runs one of the build's programs while the cluster is watched. One
+        still running after `timeout_s` is stopped with whatever it started.
+        That is a limit reached, which says nothing of what the program would
+        have answered: it stops the run (RunStopped), and is never returned
+        as the program's refusal. With `required` False, for a command the
+        run can go on without, (None, what it had written) is returned."""
+        argv = self.wrap(list(command))
         e = self._env()
         e.update(env or {})
         # The command runs while the cluster is watched: a Worker that dies
@@ -237,9 +263,11 @@ class Cluster:
         with open(log, "wb") as f:
             p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
                                  env=e, start_new_session=True)
+        gave_up = False
         try:
             while p.poll() is None:
                 if time.monotonic() > give_up:
+                    gave_up = True
                     break
                 self.check()
                 time.sleep(POLL_S)
@@ -250,13 +278,19 @@ class Cluster:
                 except (ProcessLookupError, PermissionError):
                     pass
                 p.wait()
-        code = p.returncode if time.monotonic() <= give_up else None
+        # A program that ended is its own answer, however close to the limit.
+        code = None if gave_up else p.returncode
         self.commands[n]["exit"] = code
         with open(log, "rb") as f:
             out = f.read().decode(errors="replace")
-        if code is None:
-            out = "gave up after %g s: %s" % (timeout_s, out[-400:])
         self.check()
+        if gave_up:
+            what = " ".join([os.path.basename(command[0])] + [
+                a for a in command[1:2] if not a.startswith("-")])
+            if required:
+                raise RunStopped("timeout", "%s %s had not ended after %g s and was stopped; "
+                                 "its log is %s" % (self.build.name, what, timeout_s, log))
+            out = "gave up after %g s: %s" % (timeout_s, out[-400:])
         return code, out
 
     def submit(self, restore=None):
@@ -272,6 +306,29 @@ class Cluster:
         ok = code == 0 and '"ok":true' in out and m is not None
         return ok, (int(m.group(1)) if m else None), out.strip()
 
+    def submit_sql(self, sql, name, parallelism, restore=None):
+        """Submits a SQL file through the build's clink_submit_sql, which plans
+        it and posts the job to the Coordinator's HTTP port: the path a SQL job
+        takes to a cluster, with the restore a submission can name. Returns
+        (accepted as one job, the ids of the jobs it started, its output)."""
+        args = [self.build.submit_sql, "--file", sql, "--coordinator-host", "127.0.0.1",
+                "--coordinator-port", str(self.http), "--name", name, "-p", str(parallelism),
+                "--checkpoint-dir", self.checkpoints, "--checkpoint-interval-ms", "3600000",
+                "--max-restarts-on-worker-loss", "0"]
+        if restore is not None:
+            args += ["--restore-from-dir", restore[0], "--restore-from-checkpoint-id",
+                     str(restore[1])]
+        code, out = self.run(args, timeout_s=90)
+        # A script submits a job for each statement that writes, and the
+        # Coordinator answers each with its id: every one is returned, in
+        # order, so a caller can see that there is one.
+        jobs = []
+        for m in re.finditer(r'"job_id":\s*(\d+)', out):
+            if int(m.group(1)) not in jobs:
+                jobs.append(int(m.group(1)))
+        ok = code == 0 and re.search(r'"ok":\s*true', out) is not None and len(jobs) == 1
+        return ok, jobs, out.strip()
+
     def savepoint(self, job):
         code, out = self.ctl("savepoint", "--job-id=%d" % job, "--timeout-s=60",
                              "--coordinator-port=%d" % self.control, timeout_s=90)
@@ -279,17 +336,42 @@ class Cluster:
         return (int(m.group(1)) if code == 0 and m else None), out.strip()
 
     def cancel(self, job):
-        return self.ctl("cancel", "--job-id=%d" % job, "--coordinator-port=%d" % self.control)
+        # A run goes on without it: stopping the cluster ends the job too.
+        return self.ctl("cancel", "--job-id=%d" % job, "--coordinator-port=%d" % self.control,
+                        required=False)
 
     def _get(self, path):
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.http, path), timeout=5) as r:
-                return json.load(r)
-        except (OSError, urllib.error.URLError, ValueError):
-            return None
+        """The JSON document at `path` of the Coordinator's HTTP API, or None
+        when it gives none: the route is not there, or it did not answer in
+        three tries."""
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.http, path),
+                                            timeout=5) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError:
+                return None
+            except (OSError, urllib.error.URLError, ValueError):
+                if attempt < 2:
+                    time.sleep(POLL_S)
+        return None
 
     def job(self, job):
         return self._get("/api/v1/jobs/%d" % job)
+
+    def jobs(self):
+        """The ids of the jobs the Coordinator holds, or None when it does
+        not say."""
+        doc = self._get("/api/v1/jobs")
+        if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), list):
+            return None
+        return sorted(j.get("id") for j in doc["jobs"] if isinstance(j, dict))
+
+    def lineage(self, job):
+        return self._get("/api/v1/jobs/%d/lineage" % job)
+
+    def graph(self, job):
+        return self._get("/api/v1/jobs/%d/graph" % job)
 
     def operators(self, job):
         doc = self._get("/api/v1/jobs/%d/operators" % job)

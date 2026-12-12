@@ -385,16 +385,18 @@ jobs:
           retention-days: 1
       - name: Upload the upgrade gate's builds
         # The upgrade-gate job runs clink-audit upgrade against this build's
-        # clink, clink_node and the upgrade-check job and its variants, inside
-        # this toolchain image with no network but loopback. clink and
-        # clink_node need the fetched wasmtime library, which that job installs
-        # in its container: the gate passes the builds no LD_LIBRARY_PATH.
+        # clink, clink_node, the upgrade-check job and its variants, and
+        # clink_submit_sql for the SQL jobs, inside this toolchain image with
+        # no network but loopback. clink and clink_node need the fetched
+        # wasmtime library, which that job installs in its container: the gate
+        # passes the builds no LD_LIBRARY_PATH.
         uses: actions/upload-artifact@v4
         with:
           name: upgrade-gate-builds
           path: |
             build/clink
             build/clink_node
+            build/clink_submit_sql
             build/examples/upgrade_check_job*.so
             build/_deps/wasmtime_capi-src/**/lib/libwasmtime.so
           if-no-files-found: error
@@ -481,19 +483,32 @@ jobs:
 
   upgrade-gate:
     name: Upgrade validation gate (bounded)
-    # clink-audit upgrade against this commit's build: the control, a wrong
+    # clink-audit upgrade against this commit's build
+    # (scripts/upgrade-gate.sh). For the compiled job: the control, a wrong
     # aggregate, lost timers, a schema the engine must refuse before running
-    # anything, a changed uid, a wrong evidence digest and a timeout
-    # (scripts/upgrade-gate.sh, about two minutes). The build job's binaries
-    # run inside the toolchain image they were built in, started with
+    # anything, a changed uid, a wrong evidence digest and a timeout. For SQL
+    # jobs the user supplies: a windowed and a record-wise control, a savepoint
+    # that exists before any validation command starts, a continuation that
+    # leaves restored windows unexercised and one whose watermark a quiet
+    # partition's restored progress decides, a submission that forgets the
+    # restore, one that starts a second job, a changed aggregate, duplicated
+    # output, two builds that agree and are both wrong,
+    # missing and damaged evidence, plans and scripts outside the supported
+    # subset, a missing capability, a limit and an interrupt. The build job's
+    # binaries run inside the toolchain image they were built in, started with
     # --network none: the container's only interface is loopback, which the
-    # gate proves before any build runs and refuses to run without. The
-    # prior-release pair and every other scenario are
-    # examples/upgrade-check/run.sh.
+    # gate proves before any build runs and refuses to run without. A SQL
+    # job's restored sink writes to a ClickHouse server the gate starts for
+    # each command from the binary of the server image
+    # docker/integration-services.yml pins, copied out of it here. The
+    # prior-release pairs, the scenarios that rewrite a snapshot (which need
+    # pyarrow) and every other scenario are examples/upgrade-check/run.sh and
+    # examples/sql-upgrade-check/run.sh, which scripts/upgrade-gate.sh --full
+    # runs.
     needs: [build, toolchain-manifest]
     if: always() && needs.build.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       TOOLCHAIN: ${{ needs.toolchain-manifest.outputs.ref || format('ghcr.io/{0}/clink-build:main', github.repository_owner) }}
     steps:
@@ -515,13 +530,27 @@ jobs:
         # installed there, in this container only.
         run: |
           set -euo pipefail
-          chmod +x build/clink build/clink_node
+          chmod +x build/clink build/clink_node build/clink_submit_sql
           test -f build/_deps/wasmtime_capi-src/lib/libwasmtime.so
+          # The ClickHouse server binary, from the pinned image: the gate
+          # container has no network to fetch anything with.
+          clickhouse_image="$(grep -m1 -o 'clickhouse/clickhouse-server:26.8@sha256:[0-9a-f]*' docker/integration-services.yml)"
+          docker pull -q "${clickhouse_image}"
+          holder="$(docker create "${clickhouse_image}")"
+          docker cp -L "${holder}:/usr/bin/clickhouse" "${GITHUB_WORKSPACE}/upgrade-gate-clickhouse"
+          docker rm "${holder}" >/dev/null
+          # Only the binary is needed from here on; the runner's disk is small.
+          docker rmi "${clickhouse_image}" >/dev/null 2>&1 || true
+          chmod +x "${GITHUB_WORKSPACE}/upgrade-gate-clickhouse"
           docker pull -q "${TOOLCHAIN}"
           docker run --rm --network none --user root \
             -v "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}" -w "${GITHUB_WORKSPACE}" \
             -e WORK="${GITHUB_WORKSPACE}/upgrade-gate-work" -e CLINK_BIN_DIR="${GITHUB_WORKSPACE}/build" \
-            "${TOOLCHAIN}" bash -c 'cp build/_deps/wasmtime_capi-src/lib/libwasmtime.so /usr/local/lib/ && ldconfig && exec scripts/upgrade-gate.sh'
+            -e CLICKHOUSE_SERVER="${GITHUB_WORKSPACE}/upgrade-gate-clickhouse" \
+            "${TOOLCHAIN}" bash -c 'cp build/_deps/wasmtime_capi-src/lib/libwasmtime.so /usr/local/lib/ && ldconfig || exit 1
+              # The ClickHouse server keeps its logs and data unreadable to
+              # others; the upload below runs as another user than this one.
+              scripts/upgrade-gate.sh; code=$?; chmod -R a+rX "${WORK}" 2>/dev/null; exit "${code}"'
       - name: Upload the gate's qualification bundle on failure
         if: failure()
         uses: actions/upload-artifact@v4

@@ -17,6 +17,23 @@ and under it must be denied before a packet leaves (EPERM or EACCES from the
 sandbox, ENETUNREACH in the namespace); and two sockets on 127.0.0.1 must
 connect under it. The states are clink_audit.isolation's: enforced,
 unavailable, not-enforced, inconclusive. Only enforced lets a build run.
+
+A SQL job names endpoints of its own, and one of them may be on loopback (a
+tunnel to the cluster it runs against). So a SQL job's runs are narrowed
+further, to the ports of the check's own services: narrowed(ports) is the
+wrap for a process that may connect to those loopback ports and nothing
+else. Under sandbox-exec that is a profile naming each port, and
+prove_narrowing() shows it holds: of two listeners on 127.0.0.1, both
+answering without it, the one named is reached under it and the other is
+denied. In a namespace there is no such profile and narrowed() is the wrap
+itself: a process can connect to anything that listens on the namespace's
+loopback. In a namespace the gate made, that is only what the gate started.
+In one it was started in (a container with no network), it is also whatever
+else runs in that container, a server the caller started there included.
+So the gate does not reason from the mechanism: reach() says what a process
+under a wrap comes to when it connects to each of a list of endpoints, and
+the gate asks it of every endpoint the SQL itself names before a build's
+cluster starts.
 """
 
 import os
@@ -25,10 +42,44 @@ import shutil
 import subprocess
 import sys
 
-from ..isolation import _CONNECT_OUT, _DENIED, _LOOPBACK_PAIR, LoopbackIsolation
+from ..isolation import (_CONNECT_OUT, _DENIED, _LOOPBACK_PAIR, LoopbackIsolation,
+                         loopback_ports_profile)
+
+# What a connection comes to when it is denied before a packet leaves: by the
+# sandbox (EPERM, EACCES) or for want of any interface but lo (ENETUNREACH).
+DENIED = frozenset(_DENIED)
 
 NETNS_ENV = "CLINK_UPGRADE_NETNS"
 OUTSIDE_ENV = "CLINK_UPGRADE_OUTSIDE_CONNECT"
+
+
+# Prints, for each host:port argument, what a connection to it came to.
+_REACH = """
+import errno, socket, sys
+for target in sys.argv[1:]:
+    host, _, port = target.rpartition(":")
+    try:
+        infos = socket.getaddrinfo(host.strip("[]"), int(port), type=socket.SOCK_STREAM)
+    except (OSError, ValueError):
+        print(target, "unresolvable", "-")
+        continue
+    seen = []
+    for family, kind, proto, _, addr in infos:
+        s = socket.socket(family, kind, proto)
+        s.settimeout(1.5)
+        try:
+            s.connect(addr)
+            seen.append(("connected", addr[0]))
+        except socket.timeout:
+            seen.append(("timeout", addr[0]))
+        except OSError as e:
+            seen.append((errno.errorcode.get(e.errno, str(e.errno)), addr[0]))
+        finally:
+            s.close()
+    order = ["connected", "timeout"]
+    seen.sort(key=lambda x: order.index(x[0]) if x[0] in order else len(order))
+    print(target, seen[0][0], seen[0][1])
+"""
 
 
 def _run(argv):
@@ -133,3 +184,66 @@ class RunIsolation:
         if not self.enforced:
             raise RuntimeError("isolation is %s: %s" % (self.state or "not established", self.detail))
         return self._wrap(list(argv))
+
+    # ---- narrowing to named loopback ports ----------------------------------------
+
+    @property
+    def narrows(self):
+        """Whether narrowed() is a boundary of its own here (sandbox-exec), or
+        the isolation already is (a namespace whose loopback is the run's)."""
+        return (self._inner is None and self._platform == "Darwin"
+                and bool(shutil.which("sandbox-exec")))
+
+    def narrowed(self, ports):
+        """The wrap for a process that may connect to these loopback ports and
+        to nothing else."""
+        if not self.enforced:
+            raise RuntimeError("isolation is %s: %s" % (self.state or "not established", self.detail))
+        if not self.narrows:
+            return self._wrap
+        prefix = [shutil.which("sandbox-exec"), "-p", loopback_ports_profile(ports)]
+        return lambda argv: prefix + list(argv)
+
+    def reach(self, wrap, endpoints):
+        """What a process under `wrap` comes to when it connects to each of
+        `endpoints` ("host:port"): {endpoint: (outcome, address)}, the outcome
+        "connected", "timeout", "unresolvable" or an errno name."""
+        if not endpoints:
+            return {}
+        out = {}
+        text = _run(wrap([sys.executable, "-I", "-c", _REACH] + list(endpoints)))
+        for line in text.split("\n"):
+            parts = line.split()
+            if len(parts) == 3:
+                out[parts[0]] = (parts[1], parts[2])
+        return out
+
+    def prove_narrowing(self):
+        """(proven, detail): that narrowed() holds here. Where the isolation
+        is a namespace there is nothing to narrow, and the detail says so."""
+        if not self.enforced:
+            return False, "isolation is %s" % (self.state or "not established")
+        if not self.narrows:
+            return True, ("the run's loopback is its own namespace's" if self._inner is None
+                          else "the test's own wrapper")
+        import socket
+        named, other = socket.socket(), socket.socket()
+        try:
+            for s in (named, other):
+                s.bind(("127.0.0.1", 0))
+                s.listen(4)
+            a, b = ("127.0.0.1:%d" % s.getsockname()[1] for s in (named, other))
+            plain = self.reach(list, [a, b])
+            under = self.reach(self.narrowed([named.getsockname()[1]]), [a, b])
+        finally:
+            named.close()
+            other.close()
+        got = (plain.get(a, ("",))[0], plain.get(b, ("",))[0],
+               under.get(a, ("",))[0], under.get(b, ("",))[0])
+        if got[0] != "connected" or got[1] != "connected":
+            return False, "two loopback listeners did not both answer without the narrowing (%s, %s)" % got[:2]
+        if got[2] != "connected" or got[3] not in _DENIED:
+            return False, ("under a profile naming one of two loopback listeners, the one named "
+                           "was %s and the other %s" % (got[2] or "not tried", got[3] or "not tried"))
+        return True, ("of two loopback listeners that both answered without it, a profile naming "
+                      "one reached it and was denied the other (%s)" % got[3])

@@ -27,10 +27,21 @@ continuation, and reports separately:
 It passes only when every required check completed and passed. What it
 establishes is compatibility for this job, this evidence and this
 configuration, not that every job upgrades.
+
+A SQL job the user supplies is validated by the same commands with `--sql`
+(sqlgate.py): `import` binds an existing savepoint to its SQL, its
+destination's definition, a retained log of its source and an independent
+reference's definition; `record --sql` makes such a savepoint from a retained
+log; and `check --sql` restores both builds from it, each reading the log
+from a replica on loopback and writing to a disposable ClickHouse server,
+proves the restore before it releases the continuation, and reports the same
+conclusions. Its evidence is version 2 of the same format; version 1 reads as
+before.
 """
 
 EVIDENCE_FORMAT = "clink-upgrade-evidence"
 EVIDENCE_VERSION = 1
+SQL_EVIDENCE_VERSION = 2
 REPORT_FORMAT = "clink-upgrade-report"
 REPORT_VERSION = 1
 TEST_FORMAT = "clink-upgrade-test"

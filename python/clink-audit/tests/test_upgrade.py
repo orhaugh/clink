@@ -11,7 +11,6 @@ import stat
 import struct
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -296,6 +295,7 @@ class TestClusterLimits(unittest.TestCase):
                     interrupted, env=dict(FAKE_NODE_MODE=mode, **env))
         try:
             c.start()
+            self.started = True
             with self.assertRaises(RunStopped) as cm:
                 c.wait(lambda: False, "nothing")
             return cm.exception
@@ -325,8 +325,10 @@ class TestClusterLimits(unittest.TestCase):
         self.assertEqual(e.kind, "output")
 
     def test_an_interrupt_stops_the_run(self):
-        t0 = time.monotonic()
-        e = self.stopped("run", interrupted=lambda: "signal 2" if time.monotonic() - t0 > 1 else "")
+        # The interrupt arrives once the cluster is up, however long that took:
+        # one that arrived while it started would stop the start, not the run.
+        self.started = False
+        e = self.stopped("run", interrupted=lambda: "signal 2" if self.started else "")
         self.assertEqual(e.kind, "interrupted")
 
 
@@ -485,6 +487,34 @@ class TestCommand(unittest.TestCase):
         idx.write_bytes(text)
         self.assertEqual(self.run_check(hashlib.sha256(text).hexdigest()), 3)
         self.assertEqual(self.report()["checks"][0]["verdict"], "unsupported")
+
+    def test_an_error_of_the_commands_own_is_no_verdict(self):
+        from clink_audit.upgrade import gate
+        kept = gate._check
+
+        def broken(defn, defn_error, args, baseline, candidate, tools, g, report, out):
+            raise KeyError("watermark")
+
+        def broken_after_a_failure(defn, defn_error, args, baseline, candidate, tools, g, report, out):
+            report.set("behaviour.output", gate.FAILED, "1 row missing")
+            raise KeyError("watermark")
+        try:
+            gate._check = broken
+            self.assertEqual(self.run_check(self.digest), 3)
+            r = self.report()
+            self.assertEqual(r["result"], "not established")
+            self.assertEqual(r["error"]["type"], "KeyError")
+            self.assertIn("stopped on an error of its own (KeyError: 'watermark')",
+                          r["checks"][0]["reason"])
+            self.assertFalse([c for c in r["checks"] if c["verdict"] in ("passed", "failed")])
+            # A mismatch found before the error is still the result.
+            gate._check = broken_after_a_failure
+            self.assertEqual(self.run_check(self.digest, out="out2"), 1)
+            r = self.report("out2")
+            self.assertEqual(r["result"], "failed")
+            self.assertEqual(r["error"]["type"], "KeyError")
+        finally:
+            gate._check = kept
 
     def test_an_existing_output_directory_is_bad_usage(self):
         (self.root / "taken").mkdir()
