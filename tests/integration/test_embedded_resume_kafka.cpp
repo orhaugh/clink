@@ -206,7 +206,12 @@ protected:
              "--checkpoint-dir=" + (root_ / "ckpt").string(),
              "--checkpoint-interval-ms=200"},
             root_,
-            clink::itest::ProcOptions{.env = {{"CLINK_PROTOCOL_TRACE_DIR", trace_dir().string()}}});
+            // A script run logs warnings and errors unless it is told otherwise.
+            // The line the test reads from the second run, "resuming from
+            // checkpoint", is the Coordinator's lifecycle, so the run is asked
+            // for it.
+            clink::itest::ProcOptions{.env = {{"CLINK_PROTOCOL_TRACE_DIR", trace_dir().string()},
+                                              {"CLINK_LOG_LEVEL", "info"}}});
     }
 
     // Both processes trace into one directory: together they are one run of
